@@ -171,7 +171,8 @@ pub fn hsl(h: f32, s: f32, l: f32) -> Color32 {
 
 pub fn apply(ctx: &egui::Context, p: &Palette) {
     let mut v = if p.dark { Visuals::dark() } else { Visuals::light() };
-    v.panel_fill = p.bg;
+    // Linux: tło okna z zaokrąglonymi rogami rysuje `Gui::draw`, panele nie mogą go zakrywać
+    v.panel_fill = if cfg!(windows) { p.bg } else { Color32::TRANSPARENT };
     // okienka i menu zostają kryjące, żeby dało się je czytać nad treścią
     v.window_fill = if p.dark { Palette::DARK.card } else { p.card.to_opaque() };
     v.extreme_bg_color = if p.dark { Palette::DARK.card } else { p.card };

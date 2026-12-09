@@ -838,6 +838,14 @@ impl Gui {
             });
     }
     fn draw(&mut self, ui: &mut egui::Ui) {
+        // Linux: okno bez ramki nie ma zaokrąglonych rogów od systemu (w Windows 11 robi to DWM),
+        // więc tło okna rysujemy sami jako zaokrąglony prostokąt na przezroczystym oknie
+        if cfg!(not(windows)) {
+            let r = window_radius(ui.ctx());
+            let screen = ui.ctx().content_rect();
+            let bg = if self.full { full::BASE } else { self.p.bg };
+            ui.ctx().layer_painter(egui::LayerId::background()).rect_filled(screen, CornerRadius::same(r), bg);
+        }
         if !self.full {
             self.drag_strip(ui);
         }
@@ -874,7 +882,7 @@ impl Gui {
                     if k < 1.0 {
                         let screen = ui.ctx().content_rect();
                         let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::new("main-in"));
-                        ui.ctx().layer_painter(layer).rect_filled(screen, egui::CornerRadius::ZERO, self.p.bg.gamma_multiply(1.0 - widgets::ease(k)));
+                        ui.ctx().layer_painter(layer).rect_filled(screen, CornerRadius::same(window_radius(ui.ctx())), self.p.bg.gamma_multiply(1.0 - widgets::ease(k)));
                         ui.ctx().request_repaint();
                     } else {
                         self.main_in = None;
@@ -890,7 +898,11 @@ impl Gui {
     }
 
     fn main(&mut self, ui: &mut egui::Ui) {
-        let p = self.p;
+        let mut p = self.p;
+        // Linux: tło okna (z zaokrąglonymi rogami) jest już narysowane, panele go nie zakrywają
+        if cfg!(not(windows)) {
+            p.bg = egui::Color32::TRANSPARENT;
+        }
         egui::Panel::bottom("player")
             .exact_size(96.0)
             .frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin::symmetric(18, 0)))
@@ -1395,6 +1407,16 @@ fn panel_anim(ctx: &egui::Context, id: &str, open: bool, _secs: f32) -> f32 {
     if open { widgets::float(t) } else { t * t * t }
 }
 
+/// Promień rogów okna rysowanych przez aplikację: tylko Linux (w Windows 11 rogi robi system),
+/// i tylko gdy okno nie jest zmaksymalizowane ani na pełnym ekranie.
+pub fn window_radius(ctx: &egui::Context) -> u8 {
+    if cfg!(windows) {
+        return 0;
+    }
+    let (max, full) = ctx.input(|i| (i.viewport().maximized.unwrap_or(false), i.viewport().fullscreen.unwrap_or(false)));
+    if max || full { 0 } else { 12 }
+}
+
 /// Ziarno jak w motywach Zena: drobny szum na całym oknie (suwak 0–100 % → siła 25–100 %).
 fn grain(ctx: &egui::Context, amount: f32) {
     const SIZE: usize = 256;
@@ -1426,5 +1448,8 @@ fn grain(ctx: &egui::Context, amount: f32) {
     let ppp = ctx.pixels_per_point();
     let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(screen.width() * ppp / SIZE as f32, screen.height() * ppp / SIZE as f32));
     let layer = egui::LayerId::new(egui::Order::Debug, egui::Id::new("grain"));
-    ctx.layer_painter(layer).image(tex.id(), screen, uv, egui::Color32::from_white_alpha((strength * 0.13 * 255.0) as u8));
+    // prostokąt z teksturą i rogami okna: na Linuksie ziarno nie wychodzi poza zaokrąglone rogi
+    let shape = egui::epaint::RectShape::filled(screen, CornerRadius::same(window_radius(ctx)), egui::Color32::from_white_alpha((strength * 0.13 * 255.0) as u8))
+        .with_texture(tex.id(), uv);
+    ctx.layer_painter(layer).add(shape);
 }

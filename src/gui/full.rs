@@ -116,7 +116,11 @@ pub fn show(g: &mut Gui, ui: &mut egui::Ui) {
     if !g.os_full || !g.full {
         egui::Panel::bottom("player")
             .exact_size(96.0)
-            .frame(egui::Frame::new().fill(tinted).inner_margin(egui::Margin::symmetric(18, 0)))
+            .frame(egui::Frame::new().fill(tinted).inner_margin(egui::Margin::symmetric(18, 0)).corner_radius({
+                // Linux: dolne rogi okna zaokrąglone jak reszta okna
+                let r = super::window_radius(&ctx);
+                CornerRadius { nw: 0, ne: 0, sw: r, se: r }
+            }))
             .show_separator_line(false)
             .show(ui, |ui| playback::bar(g, ui));
     } else {
@@ -145,7 +149,8 @@ pub fn show(g: &mut Gui, ui: &mut egui::Ui) {
 
     // krycie tła jak w reszcie aplikacji (suwak przezroczystości): pod spodem prześwituje akryl
     let glass = 1.0_f32;
-    egui::CentralPanel::default().frame(egui::Frame::new().fill(BASE)).show(ui, |ui| {
+    let top = super::window_radius(&ctx);
+    egui::CentralPanel::default().frame(egui::Frame::new().fill(BASE).corner_radius(CornerRadius { nw: top, ne: top, sw: 0, se: 0 })).show(ui, |ui| {
         let screen = ui.max_rect();
         let painter = ui.painter_at(screen);
         let item = g.now.item.clone();
