@@ -50,6 +50,8 @@ pub struct TrackList {
     pub error: Option<String>,
     pub filter: String,
     sort: Option<(Col, bool)>,
+    /// Łączny czas wszystkich wierszy (liczony przy zmianie listy, nie w każdej klatce).
+    total_ms: u64,
     shown: Vec<usize>,
     dirty: bool,
 }
@@ -70,6 +72,7 @@ impl TrackList {
             error: None,
             filter: String::new(),
             sort: None,
+            total_ms: 0,
             shown: Vec::new(),
             dirty: true,
         }
@@ -77,18 +80,20 @@ impl TrackList {
 
     fn simple(rows: Vec<Value>) -> Self {
         let mut list = Self::new(None);
-        list.rows = Arc::new(rows);
+        list.set_rows(Arc::new(rows));
         list.loaded = true;
         list.date = false;
         list
     }
 
     fn set_rows(&mut self, rows: Arc<Vec<Value>>) {
+        self.total_ms = rows.iter().map(data::duration).sum();
         self.rows = rows;
         self.dirty = true;
     }
 
     fn append(&mut self, rows: Vec<Value>) {
+        self.total_ms += rows.iter().map(data::duration).sum::<u64>();
         Arc::make_mut(&mut self.rows).extend(rows);
         self.dirty = true;
     }
@@ -129,9 +134,6 @@ impl TrackList {
         self.shown = shown;
     }
 
-    fn total_ms(&self) -> u64 {
-        self.rows.iter().map(data::duration).sum()
-    }
 }
 
 enum RowAction {
@@ -147,14 +149,14 @@ enum RowAction {
 const ROW: f32 = 56.0;
 
 fn summary(g: &Gui, list: &TrackList) -> String {
-    let ms = list.total_ms();
+    let ms = list.total_ms;
     let (h, m) = (ms / 3_600_000, ms / 60_000 % 60);
     let long = if h > 0 { format!("{h} h {m} min") } else { format!("{m} min {} s", ms / 1000 % 60) };
     g.lang.f("{0} songs, {1}", &[&list.rows.len(), &long])
 }
 
-/// `.list`: tabela utworów w karcie z ramką; rysujemy tylko widoczne wiersze, a nagłówek
-/// przykleja się pod paskiem górnym (`position: sticky`).
+/// `.list`: tabela utworów w karcie z ramką; rysujemy tylko widoczne wiersze. Nagłówek przewija się
+/// razem z tabelą.
 /// Odstęp między nagłówkiem tabeli a pierwszym wierszem, żeby podświetlenie nie dotykało falki.
 const HEAD_GAP: f32 = 8.0;
 
@@ -188,12 +190,8 @@ fn table(g: &mut Gui, ui: &mut egui::Ui, list: &mut TrackList) {
         visible.push(data::uri(row).to_string());
         track_row(g, ui, list, &cols, row, index, pos, rect, pos + 1 == count, &mut actions);
     }
-    // nagłówek na końcu: leży nad wierszami, gdy jest przyklejony
-    let sticky = (clip.top() + 68.0).min(frame.bottom() - 38.0);
-    let head_top = inner.top().max(sticky);
-    let stuck = head_top > inner.top();
-    let head = Rect::from_min_size(egui::pos2(inner.left(), head_top), egui::vec2(inner.width(), 38.0));
-    table_head(g, ui, list, &cols, head, stuck);
+    let head = Rect::from_min_size(inner.min, egui::vec2(inner.width(), 38.0));
+    table_head(g, ui, list, &cols, head);
     g.check_likes(visible);
     for a in actions {
         match a {
@@ -231,18 +229,9 @@ fn table(g: &mut Gui, ui: &mut egui::Ui, list: &mut TrackList) {
 }
 
 /// `.thead`: 38 px, tło karty, kreska `line2` pod spodem, napisy 11,5 px wersalikami.
-fn table_head(g: &mut Gui, ui: &mut egui::Ui, list: &mut TrackList, cols: &Columns, head: Rect, stuck: bool) {
+fn table_head(g: &mut Gui, ui: &mut egui::Ui, list: &mut TrackList, cols: &Columns, head: Rect) {
     let p = g.p;
-    // przyklejony nagłówek: lekki odstęp od paska, zaokrąglone rogi, kryjące tło (wiersze pod spodem nie prześwitują)
-    // Material 3: przyklejony nagłówek to kryjąca pigułka w kolorze kontenera; w spoczynku sama kreska
-    if stuck {
-        let base = g.last_theme.unwrap_or(p);
-        ui.painter().rect_filled(head, CornerRadius::same(super::theme::radius::FULL), widgets::lerp_color(base.card2, base.sc, 0.35));
-    } else {
-        widgets::wavy_line(ui.painter(), head.shrink2(egui::vec2(14.0, 0.0)).x_range(), head.bottom() - 0.5, p.line2.gamma_multiply(0.6));
-    }
-    // blokuje kliknięcia w wiersze pod przyklejonym nagłówkiem
-    ui.interact(head, ui.scope_id().with(("thead", head.left() as i32)), Sense::hover());
+    widgets::wavy_line(ui.painter(), head.shrink2(egui::vec2(14.0, 0.0)).x_range(), head.bottom() - 0.5, p.line2.gamma_multiply(0.6));
     let font = FontId::new(11.5, bold());
     let mut cells: Vec<(Rect, String, Option<Col>, u8)> = vec![(cols.at(head, cols.n), "#".into(), None, 1)];
     cells.push((cols.at(head, cols.title), g.t("Title").to_uppercase(), Some(Col::Title), 0));
@@ -540,7 +529,7 @@ fn bars(ui: &egui::Ui, p: &Palette, center: egui::Pos2, live: bool, busy: bool) 
             })
             .collect();
         ui.painter().add(egui::Shape::line(points, Stroke::new(2.5, p.accent)));
-        ui.ctx().request_repaint();
+        widgets::next_frame(ui.ctx());
         return;
     }
     let t = ui.input(|i| i.time) as f32;
@@ -559,7 +548,7 @@ fn bars(ui: &egui::Ui, p: &Palette, center: egui::Pos2, live: bool, busy: bool) 
         ui.painter().rect_filled(Rect::from_min_max(egui::pos2(x, bottom - h), egui::pos2(x + 3.0, bottom)), CornerRadius::same(1), p.accent);
     }
     if live {
-        ui.ctx().request_repaint();
+        widgets::next_frame(ui.ctx());
     }
 }
 fn add_to_playlist(g: &mut Gui, id: String, name: String, uri: String) {
@@ -617,9 +606,17 @@ pub async fn get_patient(app: &Arc<App>, path: String) -> Result<Value, String> 
     }
 }
 
+/// Najdłuższa lista, jaką wczytujemy.
+const MAX_ROWS: usize = 10_000;
+
+/// Playlisty czytamy po 100 (tyle daje sesja odtwarzacza), resztę po 50 (tyle daje Web API).
+fn page_size(path: &str) -> usize {
+    if path.starts_with("/playlists/") { 100 } else { 50 }
+}
+
 fn page_url(path: &str, offset: usize) -> String {
     let sep = if path.contains('?') { '&' } else { '?' };
-    format!("{path}{sep}limit=50&offset={offset}")
+    format!("{path}{sep}limit={}&offset={offset}", page_size(path))
 }
 
 #[derive(Clone)]
@@ -664,13 +661,14 @@ async fn fetch_rows(
         .as_u64()
         .map(|t| t as usize)
         .unwrap_or_else(|| head["items"].as_array().map_or(0, Vec::len))
-        .min(10_000);
+        .min(MAX_ROWS);
+    let size = page_size(path);
     let mut all = to_rows(&head, pick);
     on_page(all.clone(), all.len(), total);
     let limit = Arc::new(tokio::sync::Semaphore::new(parallel));
     let mut set = tokio::task::JoinSet::new();
-    for i in 1..total.div_ceil(50) {
-        let (app, url, limit) = (app.clone(), page_url(path, i * 50), limit.clone());
+    for i in 1..total.div_ceil(size) {
+        let (app, url, limit) = (app.clone(), page_url(path, i * size), limit.clone());
         set.spawn(async move {
             let _permit = limit.acquire_owned().await;
             (i, get_patient(&app, url).await)
@@ -788,6 +786,10 @@ fn load_tracks(g: &mut Gui, src: Source) {
         let progress = sink.clone();
         let result = fetch_rows(&app, &path, &pick, first, 6, move |page, done, total| {
             progress.apply(move |g| {
+                // pierwsza strona listy dłuższej niż limit: mówimy, że pokazujemy tylko początek
+                if done <= 100 && total >= MAX_ROWS {
+                    g.toast(g.t("Only the first 10,000 songs are shown."));
+                }
                 if g.nav == nav
                     && let Some(list) = g.view.list_mut()
                 {
@@ -957,6 +959,8 @@ pub struct Artist {
     more: bool,
     busy: bool,
     error: Option<String>,
+    stats: Option<Value>,
+    asked_followers: bool,
 }
 
 pub enum View {
@@ -1116,12 +1120,7 @@ pub fn open(g: &mut Gui) {
                         };
                         load_tracks(g, src);
                     }
-                    Err(e) => {
-                        if let View::Playlist { list, .. } = &mut g.view {
-                            list.error = Some(e);
-                            list.loaded = true;
-                        }
-                    }
+                    Err(e) => keep_stored(g, nav, id.clone(), e),
                 }
             });
             // zapisane wiersze pokazujemy od razu, zanim przyjdzie nagłówek
@@ -1133,36 +1132,20 @@ pub fn open(g: &mut Gui) {
         }
         Page::Artist(id) => {
             g.view = View::Artist(Artist::default());
-            let id2 = id.clone();
+            let key = id.clone();
             g.get(format!("/artists/{id}"), move |g, r| {
                 if g.nav != nav {
                     return;
                 }
                 if let View::Artist(a) = &mut g.view {
                     match r {
-                        Ok(head) => {
-                            let missing = !head["followers"]["total"].is_number();
-                            a.head = Some(head);
-                            if missing {
-                                // sesja nie podaje obserwujących: bierzemy je z oficjalnego Web API
-                                // (adres z `ids`, żeby zapytanie poszło do Web API, a nie przez sesję)
-                                g.get(format!("/artists?ids={id2}"), move |g, r| {
-                                    if g.nav != nav {
-                                        return;
-                                    }
-                                    let total = r.ok().and_then(|v| v["artists"][0]["followers"]["total"].as_u64());
-                                    if let (Some(n), View::Artist(a)) = (total, &mut g.view)
-                                        && let Some(head) = a.head.as_mut()
-                                    {
-                                        head["followers"] = json!({ "total": n });
-                                    }
-                                });
-                            }
-                        }
+                        Ok(head) => a.head = Some(head),
                         Err(e) => a.error = Some(e),
                     }
                 }
+                merge_stats(g, &key);
             });
+            let key = id.clone();
             g.get(format!("/artists/{id}/top-tracks"), move |g, r| {
                 if g.nav != nav {
                     return;
@@ -1172,8 +1155,18 @@ pub fn open(g: &mut Gui) {
                 if let View::Artist(a) = &mut g.view {
                     a.top = top;
                 }
+                merge_stats(g, &key);
             });
-            check_saved(g, format!("spotify:artist:{id}"));
+            let key = id.clone();
+            g.call("artistStats", json!({ "id": id }), move |g, r| {
+                if g.nav != nav {
+                    return;
+                }
+                if let View::Artist(a) = &mut g.view {
+                    a.stats = Some(r.unwrap_or(Value::Null));
+                }
+                merge_stats(g, &key);
+            });            check_saved(g, format!("spotify:artist:{id}"));
             more_releases(g, id);
         }
         Page::Settings => {
@@ -1181,6 +1174,75 @@ pub fn open(g: &mut Gui) {
             settings::open(g);
         }
     }
+}
+
+/// Nie udało się pobrać nagłówka playlisty (np. brak sieci): pokazujemy zapisane utwory, jeśli są.
+fn keep_stored(g: &mut Gui, nav: u64, id: String, error: String) {
+    if let View::Playlist { list, .. } = &mut g.view
+        && !list.rows.is_empty()
+    {
+        list.loaded = true;
+        g.error(&error);
+        return;
+    }
+    // 403 to odmowa Spotify, a nie brak sieci
+    if error.starts_with("403") {
+        if let View::Playlist { list, .. } = &mut g.view {
+            list.error = Some(error);
+            list.loaded = true;
+        }
+        return;
+    }
+    g.call("cacheGet", json!({ "key": id }), move |g, r| {
+        if g.nav != nav {
+            return;
+        }
+        let View::Playlist { list, .. } = &mut g.view else { return };
+        list.loaded = true;
+        match r.ok().and_then(|v| v["rows"].as_array().cloned()).filter(|rows| !rows.is_empty()) {
+            Some(rows) => {
+                list.set_rows(Arc::new(rows));
+                g.error(&error);
+            }
+            None => list.error = Some(error),
+        }
+    });
+}
+
+/// Liczby od Spotify (słuchacze, obserwujący, odtworzenia) dokładane do tego, co już widać.
+/// Gdy obserwujących tam nie ma, pytamy o nich oficjalne Web API.
+fn merge_stats(g: &mut Gui, id: &str) {
+    let nav = g.nav;
+    let View::Artist(a) = &mut g.view else { return };
+    let Some(stats) = a.stats.clone() else { return };
+    for track in &mut a.top {
+        let uri = data::uri(track).to_string();
+        if let Some(n) = stats["playcounts"][&uri].as_u64() {
+            track["playcount"] = json!(n);
+        }
+    }
+    let Some(head) = a.head.as_mut() else { return };
+    if let Some(n) = stats["monthly_listeners"].as_u64() {
+        head["monthly_listeners"] = json!(n);
+    }
+    if let Some(n) = stats["followers"].as_u64() {
+        head["followers"] = json!({ "total": n });
+    }
+    if head["followers"]["total"].is_number() || std::mem::replace(&mut a.asked_followers, true) {
+        return;
+    }
+    // adres z `ids`, żeby zapytanie poszło do Web API, a nie przez sesję
+    g.get(format!("/artists?ids={id}"), move |g, r| {
+        if g.nav != nav {
+            return;
+        }
+        let total = r.ok().and_then(|v| v["artists"][0]["followers"]["total"].as_u64());
+        if let (Some(n), View::Artist(a)) = (total, &mut g.view)
+            && let Some(head) = a.head.as_mut()
+        {
+            head["followers"] = json!({ "total": n });
+        }
+    });
 }
 
 fn more_releases(g: &mut Gui, id: String) {
@@ -1919,11 +1981,15 @@ fn home(g: &mut Gui, ui: &mut egui::Ui) {
     ui.painter().galley(egui::pos2(row.left(), row.center().y - title.size().y / 2.0), title, p.text);
     ui.add_space(6.0);
     widgets::text_line(ui, g.t("What shall we listen to today?"), FontId::proportional(15.0), p.muted, 22.5);
+    let fade = egui::Id::new("home-fade");
     if g.home.loaded.is_none() {
-        ui.add_space(16.0);
-        widgets::skeleton(ui, &p, 5);
+        ui.ctx().animate_value_with_time(fade, 0.0, 0.0);
+        widgets::skeleton_grid(ui, &p, 2);
         return;
     }
+    // gotowa treść wyłania się w miejscu pustych kafelków
+    let shown = ui.ctx().animate_value_with_time(fade, 1.0, 0.35);
+    ui.multiply_opacity(shown);
     let home = g.home.clone();
     if !home.recent.is_empty() {
         widgets::section(ui, &p, g.t("Recently played"));

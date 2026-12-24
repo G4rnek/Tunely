@@ -4,7 +4,7 @@
 use crate::auth::{self, Auth, PLAYER, PLAYER_CLIENT_ID, WEB};
 use crate::bus::{Bus, Event};
 use crate::config::{Config, Preset, valid_client_id};
-use crate::{api, eq, output, player, session_reads, startup, storage, update};
+use crate::{api, eq, output, player, session_reads, soloist, startup, storage, update};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -20,6 +20,13 @@ pub struct App {
     eq: Arc<eq::Shared>,
     /// Numer ostatniej zmiany ustawień czekającej na zapis (zob. `save_soon`).
     unsaved: AtomicU64,
+    /// Numer ostatniej zmiany głośności: do Spotify Connect wysyłamy dopiero po chwili spokoju.
+    volume_mark: AtomicU64,
+    soloist: tokio::sync::Mutex<Option<soloist::Engine>>,
+    /// Stan Soloista dla ustawień: etap i ostatni błąd.
+    soloist_note: Mutex<(String, String)>,
+    /// Identyfikator Soloista w Spotify Connect.
+    soloist_id: Mutex<Option<String>>,
 }
 
 #[derive(Default)]
@@ -69,6 +76,16 @@ fn uri_list(value: &Value) -> Vec<String> {
         .collect()
 }
 
+/// Stronę 100 utworów playlisty dzieli na dwa zapytania po 50.
+fn halves(path: &str) -> Option<(String, String)> {
+    if !path.starts_with("/playlists/") {
+        return None;
+    }
+    let (head, offset) = path.split_once("limit=100&offset=")?;
+    let offset: usize = offset.parse().ok()?;
+    Some((format!("{head}limit=50&offset={offset}"), format!("{head}limit=50&offset={}", offset + 50)))
+}
+
 impl App {
     pub fn new(bus: Bus) -> Result<Self, String> {
         let config = Config::load();
@@ -87,6 +104,10 @@ impl App {
             player: Default::default(),
             bus,
             unsaved: AtomicU64::new(0),
+            volume_mark: AtomicU64::new(0),
+            soloist: Default::default(),
+            soloist_note: Mutex::new(("off".into(), String::new())),
+            soloist_id: Default::default(),
         })
     }
 
@@ -117,6 +138,11 @@ impl App {
                 app.flush();
             }
         });
+    }
+
+    /// Korektor w trakcie przesuwania suwaka: od razu słychać, zapis przychodzi po puszczeniu.
+    pub fn preview_eq(&self, settings: eq::Settings) {
+        self.eq.set(settings);
     }
 
     /// Zapisuje odłożone zmiany (wywoływane też przy zamykaniu).
@@ -160,6 +186,7 @@ impl App {
             }
             "logout" => {
                 auth::cancel_login();
+                self.stop_soloist().await;
                 self.stop_player().await;
                 self.web.logout().await;
                 self.player_auth.logout().await;
@@ -178,6 +205,19 @@ impl App {
                         Err(e) if e.starts_with("404") || e.starts_with("403") => return Err(e),
                         Err(e) => log::warn!("session read failed, asking the Web API instead: {e}"),
                     }
+                }
+                if method == "GET"
+                    && let Some((first, second)) = halves(&path)
+                {
+                    let mut page = api::call(&self.http, &self.web, &client_id, "GET", &first, None).await?;
+                    if page["next"].is_string() {
+                        let more = api::call(&self.http, &self.web, &client_id, "GET", &second, None).await?;
+                        if let (Some(all), Some(items)) = (page["items"].as_array_mut(), more["items"].as_array()) {
+                            all.extend(items.iter().cloned());
+                        }
+                        page["next"] = more["next"].clone();
+                    }
+                    return Ok(page);
                 }
                 api::call(&self.http, &self.web, &client_id, &method, &path, body).await
             }
@@ -224,6 +264,14 @@ impl App {
                 )
                 .await
             }
+            // słuchacze i liczby odtworzeń: osobno, żeby strona wykonawcy na nie nie czekała
+            "artistStats" => {
+                let id = text(&args, "id");
+                Ok(match self.session().await {
+                    Some(session) => session_reads::artist_stats(&session, &self.http, &id).await.unwrap_or(Value::Null),
+                    None => Value::Null,
+                })
+            }
             "playerSetup" => {
                 self.player_auth.login(&self.http, PLAYER_CLIENT_ID).await?;
                 self.clone().start_player().await?;
@@ -240,6 +288,15 @@ impl App {
             }
             "volume" => {
                 let percent = args.as_u64().unwrap_or(70).min(100) as u8;
+                if self.config().soloist() {
+                    if let Ok(slot) = self.soloist.try_lock()
+                        && let Some(engine) = slot.as_ref()
+                    {
+                        let _ = engine.send(soloist::commands(&json!({ "action": "volume", "percent": percent }))?);
+                    }
+                    self.save_soon(|c| c.volume = percent);
+                    return Ok(Value::Null);
+                }
                 // w trakcie łączenia odtwarzacz i tak dostanie głośność z ustawień
                 if let Ok(slot) = self.player.try_lock()
                     && let Some(running) = &slot.running
@@ -247,7 +304,64 @@ impl App {
                     running.set_volume(percent);
                 }
                 self.save_soon(|c| c.volume = percent);
+                // suwak zmienia się dziesiątki razy na sekundę; Spotify odpowiadało na to błędem 429
+                let mark = self.volume_mark.fetch_add(1, Ordering::SeqCst) + 1;
+                let app = self.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(600)).await;
+                    if app.volume_mark.load(Ordering::SeqCst) == mark
+                        && let Some(running) = &app.player.lock().await.running
+                    {
+                        running.publish_volume(percent);
+                    }
+                });
                 Ok(Value::Null)
+            }
+            "local" if self.config().soloist() => self.soloist_command(&client_id, &args).await,
+            "engine" => {
+                let on = args == "soloist";
+                self.update_config(|c| c.engine = if on { "soloist" } else { "builtin" }.into())?;
+                if on {
+                    // dwa silniki nie mogą grać naraz
+                    if let Some(running) = &self.player.lock().await.running {
+                        let _ = running.command(&json!({ "action": "pause" }));
+                    }
+                    if soloist::installed() && self.config().soloist_key {
+                        self.start_soloist().await?;
+                    }
+                } else {
+                    self.stop_soloist().await;
+                }
+                Ok(Value::Null)
+            }
+            "soloistStatus" => Ok(self.soloist_status()),
+            "soloistStart" => {
+                self.stop_soloist().await;
+                self.start_soloist().await.map(|()| Value::Null)
+            }
+            "soloistDownload" => {
+                self.stop_soloist().await;
+                self.note_soloist("downloading 0", "");
+                let result = soloist::download(&self.http, |percent| self.note_soloist(&format!("downloading {percent}"), "")).await;
+                self.note_soloist("off", result.as_ref().err().map_or("", String::as_str));
+                result?;
+                if self.config().soloist() && self.config().soloist_key {
+                    self.start_soloist().await?;
+                }
+                Ok(Value::Null)
+            }
+            "soloistKey" => {
+                let key = args.as_str().unwrap_or_default().trim().to_string();
+                if !soloist::valid_key(&key) {
+                    return Err("Paste the key exactly as Spotify shows it.".into());
+                }
+                if !soloist::installed() {
+                    return Err("Download Soloist first.".into());
+                }
+                self.stop_soloist().await;
+                tokio::task::spawn_blocking(move || soloist::save_key(&key)).await.map_err(|e| e.to_string())??;
+                self.update_config(|c| c.soloist_key = true)?;
+                self.start_soloist().await.map(|()| Value::Null)
             }
             "local" => {
                 let mut slot = self.player.lock().await;
@@ -279,9 +393,10 @@ impl App {
                     None => ("player not running".into(), false),
                 };
                 Ok(json!(format!(
-                    "Tunely {}\nWindows build: {}\nAccount type: {account}\nPlayer alive: {alive}\nBitrate: {}  Normalisation: {}  EQ: {}  Output: {}\nBlocked by rate limit for: {} s\n\nLog:\n{}",
+                    "Tunely {}\nWindows build: {}\nAccount type: {account}\nPlayer alive: {alive}\nEngine: {}\nBitrate: {}  Normalisation: {}  EQ: {}  Output: {}\nBlocked by rate limit for: {} s\n\nLog:\n{}",
                     env!("CARGO_PKG_VERSION"),
                     std::env::var("OS").unwrap_or_default(),
+                    config.engine,
                     config.bitrate,
                     config.normalisation,
                     config.eq_on,
@@ -363,7 +478,7 @@ impl App {
                     "eqBands" => c.eq_bands = bands(value),
                     "eqPresets" => c.eq_presets = presets(value),
                     "theme" if value == "light" || value == "dark" => c.theme = value.as_str().unwrap_or("dark").into(),
-                    "palette" => c.palette = value.as_str().unwrap_or("dynamic").chars().take(20).collect(),
+                    "palette" => c.palette = crate::config::palette_name(value.as_str().unwrap_or("dynamic")).chars().take(20).collect(),
                     "bitrate" => {
                         if let Some(v @ (96 | 160 | 320)) = value.as_u64() {
                             c.bitrate = v as u16;
@@ -384,6 +499,13 @@ impl App {
                     }
                     "grid" => c.grid = value.as_bool().unwrap_or(false),
                     "grain" => c.grain = value.as_f64().unwrap_or(0.1).clamp(0.0, 1.0) as f32,
+                    "blur" => c.blur = value.as_f64().unwrap_or(0.0).clamp(0.0, 1.0) as f32,
+                    "tray" => c.tray = value.as_bool().unwrap_or(true),
+                    "fps" => {
+                        if let Some(v @ (30 | 60 | 120)) = value.as_u64() {
+                            c.fps = v as u16;
+                        }
+                    }
                     _ => {}
                 })?;
                 if text(&args, "key").starts_with("eq") {
@@ -406,9 +528,16 @@ impl App {
         if !self.player_auth.has_login() {
             return None;
         }
-        for _ in 0..50 {
-            if let Some(session) = self.session_now().await {
-                return Some(session);
+        for i in 0..50 {
+            // zajęta blokada oznacza, że odtwarzacz właśnie się łączy
+            if let Ok(slot) = self.player.try_lock() {
+                if let Some(running) = &slot.running {
+                    return Some(running.session());
+                }
+                // nikt go nie uruchamia: sekunda zapasu na start aplikacji i od razu Web API
+                if i >= 5 {
+                    break;
+                }
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
@@ -442,39 +571,123 @@ impl App {
             ["playlists", id, "items"] => session_reads::playlist_items(&session, id, offset, limit).await,
             ["albums", id] => session_reads::album(&session, id).await,
             ["albums", id, "tracks"] => session_reads::album_tracks(&session, id, offset, limit).await,
-            ["artists", id] => {
-                let mut artist = session_reads::artist(&session, id).await;
-                if let Ok(value) = artist.as_mut()
-                    && let Some(stats) = session_reads::artist_stats(&session, &self.http, id).await
-                {
-                    if let Some(n) = stats["monthly_listeners"].as_u64() {
-                        value["monthly_listeners"] = json!(n);
-                    }
-                    if let Some(n) = stats["followers"].as_u64() {
-                        value["followers"] = json!({ "total": n });
-                    }
-                }
-                artist
-            }
-            ["artists", id, "top-tracks"] => {
-                let mut top = session_reads::artist_top_tracks(&session, id).await;
-                // liczba odtworzeń każdego utworu (z tego samego zapytania co słuchacze)
-                if let Ok(value) = top.as_mut()
-                    && let Some(stats) = session_reads::artist_stats(&session, &self.http, id).await
-                    && let Some(tracks) = value["tracks"].as_array_mut()
-                {
-                    for track in tracks {
-                        let uri = track["uri"].as_str().unwrap_or_default().to_string();
-                        if let Some(n) = stats["playcounts"][&uri].as_u64() {
-                            track["playcount"] = json!(n);
-                        }
-                    }
-                }
-                top
-            }
-            ["artists", id, "albums"] => session_reads::artist_albums(&session, id, offset, limit.min(50)).await,
+            ["artists", id] => session_reads::artist(&session, id).await,
+            ["artists", id, "top-tracks"] => session_reads::artist_top_tracks(&session, id).await,            ["artists", id, "albums"] => session_reads::artist_albums(&session, id, offset, limit.min(50)).await,
             _ => return None,
         })
+    }
+
+    fn soloist_status(&self) -> Value {
+        let (state, error) = self.soloist_note.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        json!({ "installed": soloist::installed(), "key": self.config().soloist_key, "state": state, "error": error })
+    }
+
+    fn note_soloist(&self, state: &str, error: &str) {
+        *self.soloist_note.lock().unwrap_or_else(|e| e.into_inner()) = (state.into(), error.into());
+        self.bus.send(Event::Soloist(self.soloist_status()));
+    }
+
+    async fn stop_soloist(&self) {
+        if let Some(engine) = self.soloist.lock().await.take() {
+            engine.stop().await;
+        }
+        self.note_soloist("off", "");
+    }
+
+    /// Uruchamia Soloista, jeśli nie działa albo zmieniły się jego ustawienia.
+    async fn start_soloist(self: &Arc<Self>) -> Result<(), String> {
+        let mut slot = self.soloist.lock().await;
+        let config = self.config();
+        if !config.soloist() {
+            return Ok(());
+        }
+        let launch = (config.device_name.clone(), config.normalisation);
+        if slot.as_ref().is_some_and(|e| e.alive() && e.launch == launch) {
+            return Ok(());
+        }
+        if !soloist::installed() {
+            return Err("Download Soloist first.".into());
+        }
+        if !config.soloist_key {
+            return Err("Add your Soloist key in Settings first.".into());
+        }
+        if let Some(old) = slot.take() {
+            old.stop().await;
+        }
+        self.note_soloist("starting", "");
+        let me = Arc::downgrade(self);
+        let note = move |note: soloist::Note| {
+            let Some(app) = me.upgrade() else { return };
+            match note {
+                soloist::Note::Player(state) => app.bus.send(Event::Player(state)),
+                soloist::Note::LoggedIn(on) => app.note_soloist(if on { "ready" } else { "pair" }, ""),
+                soloist::Note::Error(e) => {
+                    log::warn!("{e}");
+                    let state = app.soloist_note.lock().unwrap_or_else(|e| e.into_inner()).0.clone();
+                    app.note_soloist(&state, &e);
+                }
+                soloist::Note::Ended(e) => {
+                    log::warn!("{e}");
+                    app.note_soloist("off", &e);
+                }
+            }
+        };
+        match soloist::start(launch.0, launch.1, config.volume, note).await {
+            Ok(engine) => {
+                *slot = Some(engine);
+                Ok(())
+            }
+            Err(e) => {
+                self.note_soloist("off", &e);
+                Err(e)
+            }
+        }
+    }
+
+    async fn soloist_command(self: &Arc<Self>, client_id: &str, args: &Value) -> Result<Value, String> {
+        if args["action"] != "load" {
+            let slot = self.soloist.lock().await;
+            let engine = slot.as_ref().filter(|e| e.alive()).ok_or("Soloist is not running.")?;
+            return engine.send(soloist::commands(args)?).map(|()| Value::Null);
+        }
+        let body = soloist::load_body(args)?;
+        self.start_soloist().await?;
+        // tuż po starcie program jeszcze się loguje, a potem pojawia się wśród urządzeń
+        for i in 0.. {
+            if self.soloist.lock().await.as_ref().is_some_and(soloist::Engine::logged_in) {
+                break;
+            }
+            if i >= 15 {
+                return Err("Soloist is not paired yet. Finish the setup in Settings.".into());
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        let id = self.soloist_device(client_id).await?;
+        let path = format!("/me/player/play?device_id={id}");
+        let play = async |body: Value| api::call(&self.http, &self.web, client_id, "PUT", &path, Some(&body)).await;
+        match (play(body).await, args["track"].as_str()) {
+            // lista nie dała się wczytać: gramy sam utwór
+            (Err(e), Some(track)) if !e.starts_with("429") => play(json!({ "uris": [track], "position_ms": args["position"].as_u64().unwrap_or(0) })).await,
+            (result, _) => result,
+        }
+    }
+
+    async fn soloist_device(&self, client_id: &str) -> Result<String, String> {
+        for _ in 0..15 {
+            if let Some(id) = self.soloist_id.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+                return Ok(id);
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        let name = soloist::device_name(&self.config().device_name);
+        let found = api::call(&self.http, &self.web, client_id, "GET", "/me/player/devices", None).await?;
+        found["devices"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|d| d["name"] == name.as_str())
+            .and_then(|d| d["id"].as_str().map(str::to_string))
+            .ok_or_else(|| "Spotify does not see Soloist yet. Try again in a moment.".into())
     }
 
     pub async fn stop_player(&self) {
@@ -497,8 +710,26 @@ impl App {
         let bus = self.bus.clone();
         let on_event = move |state: Value| bus.send(Event::Player(state));
         let bus = self.bus.clone();
-        let on_connect = move |state: Value| bus.send(Event::Connect(state));
         let config = self.config();
+        let me = Arc::downgrade(&self);
+        let on_connect = move |state: Value| {
+            let Some(app) = me.upgrade() else { return };
+            let config = app.config();
+            if !config.soloist() {
+                bus.send(Event::Connect(state));
+                return;
+            }
+            let (state, id) = soloist::adapt(state, &soloist::device_name(&config.device_name), &config.device_id);
+            *app.soloist_id.lock().unwrap_or_else(|e| e.into_inner()) = id;
+            bus.send(Event::Connect(state));
+        };
+        if config.soloist() && config.soloist_key && soloist::installed() {
+            // osobno: gdyby Soloist nie ruszył, biblioteka i tak ma działać (błąd pokażą ustawienia)
+            let app = self.clone();
+            tokio::spawn(async move {
+                let _ = app.start_soloist().await;
+            });
+        }
         let (running, task) = tokio::time::timeout(
             Duration::from_secs(30),
             player::start(&config, token, self.eq.clone(), on_event, on_connect),
@@ -520,5 +751,18 @@ impl App {
             }
         });
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::halves;
+
+    #[test]
+    fn big_playlist_page_is_split_for_the_web_api() {
+        let (a, b) = halves("/playlists/x/items?additional_types=track&limit=100&offset=200").unwrap();
+        assert!(a.ends_with("limit=50&offset=200"));
+        assert!(b.ends_with("limit=50&offset=250"));
+        assert!(halves("/me/tracks?limit=50&offset=0").is_none());
     }
 }

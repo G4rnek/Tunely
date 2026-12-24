@@ -30,6 +30,9 @@ pub struct State {
     autostart: Option<String>,
     device_name: Option<String>,
     preset_name: String,
+    /// Wklejany klucz Soloista i to, czy właśnie coś się z nim dzieje.
+    soloist_key: String,
+    soloist_busy: bool,
     /// Korektor zmienia się płynnie, a zapis idzie dopiero po puszczeniu suwaka.
     eq_dirty: bool,
     /// Czas otwarcia strony (animacja wejścia sekcji) i położenie sekcji do zakładek.
@@ -49,6 +52,11 @@ pub fn open(g: &mut Gui) {
     g.call("storage", Value::Null, |g, r| {
         if let (Ok(v), super::View::Settings(s)) = (r, &mut g.view) {
             s.storage = Some(v);
+        }
+    });
+    g.call("soloistStatus", Value::Null, |g, r| {
+        if let Ok(v) = r {
+            g.soloist = v;
         }
     });
     g.call("autostartGet", Value::Null, |g, r| {
@@ -118,9 +126,8 @@ pub fn show(g: &mut Gui, ui: &mut egui::Ui, s: &mut State) {
             ui.add_space(40.0);
         });
     });
-    // zakładki: przyklejone pod górnym paskiem (`top: 66px`), skok do sekcji
+    // zakładki: przewijają się razem ze stroną (pod paskiem górnym nie ma już tła), skok do sekcji
     let top = ui.clip_rect().top();
-    let sticky = slot.top().max(top + 66.0);
     // jak w starej wersji: po kliknięciu trzymamy wybraną zakładkę, aż ktoś sam przewinie
     if s.locked.is_some() {
         let scrolled = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::MouseWheel { .. })));
@@ -135,7 +142,7 @@ pub fn show(g: &mut Gui, ui: &mut egui::Ui, s: &mut State) {
     let active = s.locked.unwrap_or(spy);
     let names = ["Playback", "Equalizer", "Appearance", "Account", "Storage", "About"];
     let options: Vec<(usize, String)> = names.iter().enumerate().map(|(i, n)| (i, g.t(n).to_string())).collect();
-    let area = Rect::from_min_size(egui::pos2(slot.left(), sticky), egui::vec2(slot.width(), 44.0));
+    let area = Rect::from_min_size(slot.min, egui::vec2(slot.width(), 44.0));
     let mut bar = ui.new_child(egui::UiBuilder::new().max_rect(area).layout(Layout::top_down(Align::Center)));
     if let Some(i) = widgets::set_tabs(&mut bar, &p, &options, &active) {
         s.jump = Some(i);
@@ -145,7 +152,7 @@ pub fn show(g: &mut Gui, ui: &mut egui::Ui, s: &mut State) {
     if let Some(i) = s.jump.take() {
         s.locked = Some(i);
         let from = g.page_scroll;
-        let to = (from + s.tops[i] - top - 112.0).max(0.0);
+        let to = (from + s.tops[i] - top - 68.0).max(0.0);
         let secs = 0.35 + 0.35 * ((to - from).abs() / 3000.0).min(1.0) as f64;
         s.anim = Some((now, from, to, secs));
     }
@@ -180,6 +187,7 @@ fn playback(g: &mut Gui, ui: &mut egui::Ui, s: &mut State, rise: f32) {
                 g.connect_player();
             }
         });
+        engine(g, ui, s);
         let name = s.device_name.get_or_insert_with(|| g.config.device_name.clone());
         let mut commit = false;
         widgets::setting_row(ui, &p, g.t("Device name"), g.t("How this computer appears in Spotify Connect."), |ui| {
@@ -210,6 +218,16 @@ fn playback(g: &mut Gui, ui: &mut egui::Ui, s: &mut State, rise: f32) {
             widgets::setting_row(ui, &p, g.t(title), g.t(text), |ui| {
                 if widgets::switch(ui, &p, on) {
                     save_player(g, key, json!(*on));
+                }
+            });
+        }
+        if cfg!(windows) {
+            let mut tray = g.config.tray;
+            widgets::setting_row(ui, &p, g.t("Keep playing in the tray"), g.t("Closing the window hides Tunely next to the clock instead of quitting."), |ui| {
+                if widgets::switch(ui, &p, &mut tray) {
+                    #[cfg(windows)]
+                    crate::tray::set_enabled(tray);
+                    g.save("tray", json!(tray));
                 }
             });
         }
@@ -389,6 +407,90 @@ fn slider(ui: &mut egui::Ui, p: &theme::Palette, rect: Rect, value: &mut f32, la
     ui.painter().text(egui::pos2(rect.center().x, rect.top() + 24.0 + 180.0 + 14.0), Align2::CENTER_CENTER, label, FontId::proportional(11.5), p.muted);
 }
 
+/// Wybór silnika: wbudowany albo Spotify Soloist z konfiguracją krok po kroku.
+fn engine(g: &mut Gui, ui: &mut egui::Ui, s: &mut State) {
+    let p = g.p;
+    let current = g.config.engine.clone();
+    widgets::setting_row(ui, &p, g.t("Playback engine"), g.t("Soloist is Spotify's own player. Choose it if songs do not play with the built-in one. Requires Premium."), |ui| {
+        let options = [("builtin".to_string(), g.t("Built-in").to_string()), ("soloist".into(), "Soloist".into())];
+        if let Some(v) = widgets::segmented(ui, &p, &options, &current) {
+            g.config.engine = v.clone();
+            // poprzedni silnik milknie; następne odtworzenie rusza już w nowym
+            if g.is_local() {
+                let at = g.now.position();
+                g.now.set_position(at);
+                g.now.device = None;
+                g.now.playing = false;
+                g.now.loading = false;
+            }
+            g.call("engine", json!(v), |g, r| {
+                if let Err(e) = r {
+                    g.error(&e);
+                }
+            });
+        }
+    });
+    if current != "soloist" {
+        return;
+    }
+    let status = g.soloist.clone();
+    let (installed, key) = (status["installed"] == true, status["key"] == true);
+    let state = status["state"].as_str().unwrap_or("off").to_string();
+    let percent = state.strip_prefix("downloading ").map(str::to_string);
+    let run = |g: &mut Gui, s: &mut State, cmd: &'static str, args: Value| {
+        s.soloist_busy = true;
+        g.call(cmd, args, |g, r| {
+            if let super::View::Settings(s) = &mut g.view {
+                s.soloist_busy = false;
+            }
+            if let Err(e) = r {
+                g.error(&e);
+            }
+        });
+    };
+
+    widgets::setting_row(ui, &p, g.t("1. Soloist program"), g.t("Downloaded straight from Spotify. By using it you accept Spotify's terms. Each version works for 90 days, then download it again."), |ui| {
+        if let Some(percent) = &percent {
+            widgets::button_busy(ui, &p, &format!("{percent}%"));
+        } else if widgets::button(ui, &p, g.t(if installed { "Download again" } else { "Download" }), !installed).clicked() && !s.soloist_busy {
+            run(g, s, "soloistDownload", Value::Null);
+        }
+    });
+    if !installed {
+        return;
+    }
+    widgets::setting_row(ui, &p, g.t("2. Your Soloist key"), g.t(if key { "Saved. Paste a new one to replace it." } else { "Create it on Spotify's page and paste it here. Do not share it with anyone." }), |ui| {
+        // wiersz układa się od prawej
+        if s.soloist_busy {
+            widgets::button_busy(ui, &p, g.t("Save"));
+        } else if widgets::button(ui, &p, g.t("Save"), !key).clicked() && !s.soloist_key.trim().is_empty() {
+            let value = json!(std::mem::take(&mut s.soloist_key));
+            run(g, s, "soloistKey", value);
+        }
+        widgets::secret_box(ui, &p, &mut s.soloist_key, g.t("Soloist key"), 180.0, "soloist-key");
+        if widgets::button(ui, &p, g.t("Get a key"), false).clicked() {
+            let _ = open::that(crate::soloist::KEY_PAGE);
+        }
+    });
+    if !key {
+        return;
+    }
+    let (label, hint) = match state.as_str() {
+        "ready" => (g.t("Ready"), g.t("Music plays through Soloist. The equalizer, output choice, audio quality and waves moving to the music work only with the built-in player.").to_string()),
+        "pair" => (g.t("Waiting for pairing"), g.lang.f("Open the Spotify app on this network, tap the devices icon and choose \"{0}\". You do this once.", &[&crate::soloist::device_name(&g.config.device_name)])),
+        "starting" => (g.t("Starting…"), String::new()),
+        _ => (g.t("Stopped"), status["error"].as_str().map(|e| g.lang.error(e)).unwrap_or_default()),
+    };
+    let title = g.lang.f("3. Pairing: {0}", &[&label]);
+    widgets::setting_row(ui, &p, &title, &hint, |ui| {
+        if s.soloist_busy || state == "starting" {
+            widgets::button_busy(ui, &p, g.t("Restart"));
+        } else if widgets::button(ui, &p, g.t("Restart"), false).clicked() {
+            run(g, s, "soloistStart", Value::Null);
+        }
+    });
+}
+
 /// Zmiany odtwarzacza wymagają jego ponownego uruchomienia; muzyka wraca sama.
 fn save_player(g: &mut Gui, key: &'static str, value: Value) {
     g.save(key, value);
@@ -405,6 +507,8 @@ fn set_eq(g: &mut Gui, preamp: f32, bands: Vec<f32>, save: bool) {
     if save {
         g.save("eqPreamp", json!(preamp));
         g.save("eqBands", json!(bands));
+    } else {
+        g.app.preview_eq(g.config.equalizer());
     }
 }
 
@@ -422,18 +526,18 @@ fn appearance(g: &mut Gui, ui: &mut egui::Ui, _s: &mut State, rise: f32) {
         // motyw jak na Pixelu: jasny / ciemny i kolor (z okładki albo jeden z kolorów Pixela)
         let dark = g.dark();
         let current = g.config.palette.clone();
-        let mode = if current == "dynamic" { "dynamic" } else if dark { "dark" } else { "light" };
+        let mode = if current == "dynamic" { "dynamic" } else if current == "full" { "full" } else if dark { "dark" } else { "light" };
         widgets::setting_row(ui, &p, g.t("Theme"), g.t("Dynamic follows the cover of the playing song."), |ui| {
-            let options = [("dynamic", g.t("Dynamic").to_string()), ("dark", g.t("Dark").to_string()), ("light", g.t("Light").to_string())];
+            let options = [("dynamic", g.t("Dynamic").to_string()), ("full", "Full Dynamic".to_string()), ("dark", g.t("Dark").to_string()), ("light", g.t("Light").to_string())];
             if let Some(v) = widgets::segmented(ui, &p, &options, &mode) {
-                if v == "dynamic" {
-                    g.config.palette = "dynamic".into();
-                    g.save("palette", json!("dynamic"));
+                if v == "dynamic" || v == "full" {
+                    g.config.palette = v.into();
+                    g.save("palette", json!(v));
                     g.set_theme("dark");
                 } else {
-                    if current == "dynamic" {
-                        g.config.palette = "neutral".into();
-                        g.save("palette", json!("neutral"));
+                    if current == "dynamic" || current == "full" {
+                        g.config.palette = "gray".into();
+                        g.save("palette", json!("gray"));
                     }
                     g.set_theme(v);
                 }
@@ -448,15 +552,34 @@ fn appearance(g: &mut Gui, ui: &mut egui::Ui, _s: &mut State, rise: f32) {
                     picked = Some(name.to_string());
                 }
             }
-            let base = if dark { theme::Palette::DARK } else { theme::Palette::LIGHT };
-            if widgets::swatch(ui, &p, base.accent, base.sc, current == "neutral", g.t("Default")).clicked() {
-                picked = Some("neutral".into());
-            }
             if let Some(name) = picked {
                 g.config.palette = name.clone();
                 g.save("palette", json!(name));
             }
         });
+        let fps = g.config.fps;
+        widgets::setting_row(ui, &p, g.t("Animation frame rate"), g.t("How smoothly the waves move with the music. Fewer frames use less power."), |ui| {
+            let options = [(30u16, "30".to_string()), (60, "60".to_string()), (120, "120".to_string())];
+            if let Some(v) = widgets::segmented(ui, &p, &options, &fps) {
+                widgets::set_fps(v);
+                g.save("fps", json!(v));
+            }
+        });
+        let blur = g.config.blur;
+        widgets::setting_row(ui, &p, g.t("Background blur"), g.t("Blur of the flowing background in the lyrics view. More blur is easier on the graphics card."), |ui| {
+            if let Some(v) = percent_slider(ui, &p, blur) {
+                g.config.blur = v;
+            }
+        });
+        let blur_id = egui::Id::new("blur-saved");
+        let blur_saved: f32 = ui.ctx().data(|d| d.get_temp(blur_id)).unwrap_or(g.config.blur);
+        let blur_now = g.config.blur;
+        if !ui.input(|i| i.pointer.any_down()) {
+            if blur_now != blur_saved {
+                g.save("blur", json!(blur_now));
+            }
+            ui.ctx().data_mut(|d| d.insert_temp(blur_id, blur_now));
+        }
         let grain = g.config.grain;
         widgets::setting_row(ui, &p, g.t("Grain"), g.t("How rough the background surface looks."), |ui| {
             if let Some(v) = percent_slider(ui, &p, grain) {
@@ -478,6 +601,7 @@ fn appearance(g: &mut Gui, ui: &mut egui::Ui, _s: &mut State, rise: f32) {
 /// Angielska nazwa koloru motywu (klucz tłumaczenia).
 fn color_label(name: &str) -> &'static str {
     match name {
+        "gray" => "Gray",
         "blue" => "Blue",
         "sky" => "Sky",
         "teal" => "Teal",

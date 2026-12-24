@@ -7,6 +7,7 @@ use crate::app::App;
 use eframe::egui::{self, Align2, CornerRadius, FontId, Rect, Sense, Stroke};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -46,6 +47,9 @@ pub struct Library {
     searching: bool,
     focus: bool,
     dragged: Option<String>,
+    /// Rośnie przy każdej zmianie `items`; razem z ustawieniami mówi, czy lista jest aktualna.
+    rev: u64,
+    cache: Option<(u64, Arc<Vec<Entry>>)>,
 }
 
 /// Jedna pozycja na liście (już przetłumaczona i gotowa do rysowania).
@@ -73,6 +77,8 @@ impl Library {
             searching: false,
             focus: false,
             dragged: None,
+            rev: 0,
+            cache: None,
         }
     }
 
@@ -142,6 +148,7 @@ pub fn reload_all(g: &mut Gui) {
         {
             remember(g, Kind::Playlist, rows);
             g.lib.items.insert(Kind::Playlist, rows.clone());
+            g.lib.rev += 1;
         }
     });
     for kind in [Kind::Playlist, Kind::Album, Kind::Artist] {
@@ -169,10 +176,12 @@ pub fn reload(g: &mut Gui, kind: Kind) {
                     }
                     remember(g, kind, &items);
                     g.lib.items.insert(kind, items);
+                    g.lib.rev += 1;
                 }
                 Err(e) => {
                     // pusta lista zamiast ponawiania w każdej klatce; odświeży ją następne wczytanie
                     g.lib.items.entry(kind).or_default();
+                    g.lib.rev += 1;
                     g.error(&e);
                 }
             }
@@ -195,6 +204,23 @@ fn remember(g: &mut Gui, kind: Kind, items: &[Value]) {
 pub fn liked_uri(g: &Gui) -> String {
     let id = g.me.as_ref().map(|m| data::id(m).to_string()).unwrap_or_default();
     format!("spotify:user:{id}:collection")
+}
+
+/// Lista biblioteki, układana od nowa tylko wtedy, gdy zmieniło się coś, od czego zależy.
+fn cached_entries(g: &mut Gui) -> Arc<Vec<Entry>> {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let me = g.me.as_ref().map(|m| (data::id(m), data::str_of(m, "display_name")));
+    // napis „Playlist/Album” zależy od języka
+    (g.lib.rev, g.lib.kind, &g.config.sort, &g.config.order, &g.config.pinned, g.t("Liked Songs"), me).hash(&mut h);
+    let key = h.finish();
+    if let Some((k, list)) = &g.lib.cache
+        && *k == key
+    {
+        return list.clone();
+    }
+    let list = Arc::new(entries(g));
+    g.lib.cache = Some((key, list.clone()));
+    list
 }
 
 fn entries(g: &Gui) -> Vec<Entry> {
@@ -370,7 +396,7 @@ pub fn show(g: &mut Gui, ui: &mut egui::Ui) {
     }
 
     // nawigacja: wiersze 40 px, ikona 20 px, odstęp 14
-    for (i, (page, glyph, label)) in [(Page::Home, icon::HOME, "Home"), (Page::Search, icon::SEARCH, "Search")].into_iter().enumerate() {
+    for (i, (page, glyph, label)) in [(Page::Home, icon::HOME, "Home"), (Page::Search, icon::SEARCH, "Search"), (Page::Settings, icon::SETTINGS, "Settings")].into_iter().enumerate() {
         if i > 0 {
             ui.add_space(2.0);
         }
@@ -479,8 +505,9 @@ pub fn show(g: &mut Gui, ui: &mut egui::Ui) {
     }
     let query = g.lib.query.trim().to_lowercase();
     let mine = g.lib.mine && g.lib.kind == Kind::Playlist;
-    let shown: Vec<Entry> = entries(g)
-        .into_iter()
+    let all = cached_entries(g);
+    let shown: Vec<&Entry> = all
+        .iter()
         .filter(|e| query.is_empty() || format!("{} {}", e.name, e.creator).to_lowercase().contains(&query))
         .filter(|e| !mine || e.mine)
         .collect();
@@ -781,6 +808,11 @@ fn row(g: &mut Gui, ui: &mut egui::Ui, e: &Entry, k: f32, alpha: f32, can_drag: 
     let collapsed = g.config.collapsed;
     let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 58.0), Sense::click_and_drag());
     let on = g.page == e.page;
+    // poza widokiem tylko zajmujemy miejsce: bez układania tekstu i pobierania okładek
+    // (zapas na animację wjazdu wierszy)
+    if !ui.is_rect_visible(rect.expand(60.0)) {
+        return on.then_some(rect);
+    }
     let drop = g.lib.dragged.as_ref().is_some_and(|d| *d != e.uri) && r.contains_pointer();
     if r.hovered() && !on {
         // ten sam kształt co zaznaczenie pozycji

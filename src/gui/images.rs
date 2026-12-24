@@ -131,49 +131,78 @@ async fn fetch(http: &reqwest::Client, url: &str) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-/// Przeważający żywy odcień: szare i prawie czarne piksele prawie się nie liczą.
+/// Odcień i nasycenie motywu z tych samych pięciu kolorów, z których powstaje płynne tło
+/// (inaczej tło było np. zielone, a motyw szaro-pomarańczowy).
+fn tone(pal: &[egui::Color32; 5]) -> (f32, f32) {
+    // pierwsze kolory zajmują w tle najwięcej miejsca
+    const SHARE: [f32; 5] = [1.0, 0.8, 0.55, 0.4, 0.3];
+    let colors: [(f32, f32, f32); 5] = std::array::from_fn(|i| {
+        let [r, g, b] = [pal[i].r(), pal[i].g(), pal[i].b()].map(f32::from);
+        let max = r.max(g).max(b);
+        let chroma = max - r.min(g).min(b);
+        if chroma < 1.0 {
+            return (0.0, 0.0, 0.0);
+        }
+        let turn = if max == r {
+            (g - b) / chroma
+        } else if max == g {
+            2.0 + (b - r) / chroma
+        } else {
+            4.0 + (r - g) / chroma
+        };
+        ((turn * 60.0 + 360.0) % 360.0, chroma / max, SHARE[i] * chroma / 255.0)
+    });
+    let best = colors.iter().copied().fold((0.0, 0.0, 0.0), |a, c| if c.2 > a.2 { c } else { a });
+    // same szarości: motyw prawie neutralny
+    if best.2 < 0.04 {
+        return (25.0, 0.05);
+    }
+    // uśredniamy z kolorami o podobnym odcieniu
+    let (mut x, mut y, mut sat, mut sum) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    for (hue, s, weight) in colors {
+        let apart = ((hue - best.0 + 540.0) % 360.0 - 180.0).abs();
+        if apart <= 35.0 {
+            x += hue.to_radians().cos() * weight;
+            y += hue.to_radians().sin() * weight;
+            sat += s * weight;
+            sum += weight;
+        }
+    }
+    // lekko podbite nasycenie, żeby przygaszone okładki też wyraźnie barwiły motyw
+    ((y.atan2(x).to_degrees() + 360.0) % 360.0, (sat / sum * 1.4).clamp(0.35, 1.0))
+}
+
 fn dominant(small: &image::RgbaImage) -> CoverColor {
-    let mut bins = [(0.0f32, 0.0f32, 0.0f32, 0.0f32); 24];
     let mut avg = [0.0f32; 4];
     for p in small.pixels() {
         let [r, g, b, _] = p.0.map(f32::from);
-        let max = r.max(g).max(b);
-        let min = r.min(g).min(b);
-        let sat = max - min;
+        let sat = r.max(g).max(b) - r.min(g).min(b);
         let k = 1.0 + sat * sat / 800.0;
         avg[0] += r * k;
         avg[1] += g * k;
         avg[2] += b * k;
         avg[3] += k;
-        if sat < 24.0 || max < 40.0 {
-            continue;
-        }
-        let turn = if max == r {
-            (g - b) / sat
-        } else if max == g {
-            2.0 + (b - r) / sat
-        } else {
-            4.0 + (r - g) / sat
-        };
-        let angle = (turn * 60.0 + 360.0) % 360.0;
-        let weight = (sat / 255.0) * (max / 255.0);
-        let bin = &mut bins[(angle / 15.0) as usize % 24];
-        bin.0 += weight;
-        bin.1 += angle.to_radians().cos() * weight;
-        bin.2 += angle.to_radians().sin() * weight;
-        bin.3 += sat / max * weight;
     }
-    let best = bins.iter().copied().fold((0.0, 0.0, 0.0, 0.0), |a, c| if c.0 > a.0 { c } else { a });
     let w = avg[3].max(1.0);
     let rgb = egui::Color32::from_rgb((avg[0] / w).round() as u8, (avg[1] / w).round() as u8, (avg[2] / w).round() as u8);
     let pal = palette(small);
-    if best.0 > 3.0 {
-        CoverColor { hue: (best.2.atan2(best.1).to_degrees() + 360.0) % 360.0, sat: best.3 / best.0, rgb, pal }
-    } else {
-        CoverColor { hue: 25.0, sat: 0.05, rgb, pal }
-    }
+    let (hue, sat) = tone(&pal);
+    CoverColor { hue, sat, rgb, pal }
 }
 
+#[cfg(test)]
+mod tone_tests {
+    use super::*;
+
+    #[test]
+    fn theme_follows_the_background_colors() {
+        let gray = egui::Color32::from_rgb(120, 118, 116);
+        let green = egui::Color32::from_rgb(90, 130, 100);
+        let (hue, sat) = tone(&[green, gray, green, gray, gray]);
+        assert!((120.0..150.0).contains(&hue) && sat >= 0.35, "{hue} {sat}");
+        assert_eq!(tone(&[gray; 5]), (25.0, 0.05));
+    }
+}
 fn to_color_image(img: &image::RgbaImage) -> ColorImage {
     ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw())
 }
@@ -251,7 +280,14 @@ impl Images {
             let _permit = limit.acquire_owned().await;
             let bytes = fetch(&http, &url).await;
             let decoded = match bytes {
-                Some(bytes) => tokio::task::spawn_blocking(move || decode(&bytes, max, blur)).await.ok().flatten(),
+                Some(bytes) => {
+                    let decoded = tokio::task::spawn_blocking(move || decode(&bytes, max, blur)).await.ok().flatten();
+                    if decoded.is_none() {
+                        // uszkodzony plik pobierzemy od nowa przy następnej próbie
+                        let _ = tokio::fs::remove_file(disk_path(&url)).await;
+                    }
+                    decoded
+                }
                 None => None,
             };
             let (image, color) = match decoded {

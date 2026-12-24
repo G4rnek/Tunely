@@ -33,8 +33,10 @@ On Linux, make the file executable and run it: `chmod +x Tunely-linux-x86_64 && 
 | **Spotify Connect** | Playback state is pushed by Spotify, also for your phone or speaker, instead of being polled |
 | **Equalizer** | Ten bands with presets, adapted from [Spotifast](https://github.com/crmne/spotifast) |
 | **Right panel** | Queue, recent, synced lyrics (Spotify, with [LRCLIB](https://lrclib.net) as a fallback) and devices with audio output selection |
-| **Full screen** | Cover with blurred background and lyrics next to it |
-| **Look** | Colors that follow the playing cover, dark and light theme, English and Polish |
+| **Full screen** | Cover with a flowing background and lyrics next to it, highlighted line by line |
+| **Look** | Colors that follow the playing cover (**Dynamic**, or **Full Dynamic** with the lyrics background behind the whole app), dark and light theme, English and Polish |
+| **Tray** | Closing the window keeps the music playing next to the clock (Windows) |
+| **Soloist** | Optional second playback engine, Spotify's own player, for accounts the built-in one cannot play on |
 | **Updates** | Checks GitHub at start and shows an **Update** button next to the app name |
 
 Light on resources: one process of about 140 MB of RAM in total, including the graphics driver (version 1.x needed about 400 MB with its WebView2 processes).
@@ -54,6 +56,17 @@ You can also check manually in **Settings → About**.
 
 An app in development mode supports up to 5 users, added in **User Management**.
 
+## If songs do not play: Soloist
+
+Some accounts are refused by the built-in player. In **Settings → Playback → Playback engine** choose **Soloist**, then:
+
+1. **Download** the program. Tunely fetches it straight from Spotify; it is not part of this repository or its releases.
+2. **Get a key** on Spotify's page, paste it and save. The key is yours only: do not share it.
+3. **Pair** once: in the Spotify app on the same network, choose the device ending in "Soloist".
+
+Needs Premium. The equalizer, output selection, audio quality and music-reactive waves work only with the built-in player.
+A Soloist version stops working 90 days after its release; download it again in Settings.
+
 ## Requirements
 
 - 64-bit Windows 10 or 11 with OpenGL 2.0 graphics (any GPU driver from the last decade)
@@ -70,6 +83,7 @@ The Web API is used only for search, likes, following, recently played and devic
 
 - Client ID and settings: `%APPDATA%\Tunely\config.json` (Linux: `~/.config/Tunely/config.json`). Sign-in tokens: Windows Credential Manager (Linux: the system keyring).
 - Playback errors: `%LOCALAPPDATA%\Tunely\tunely.log` (no tokens). Playlist cache, covers, audio cache (up to 1 GB) and play history: `%LOCALAPPDATA%\Tunely`, each can be cleared in Settings. On Linux all of it is in `~/.local/share/Tunely`.
+- With the Soloist engine, the program and its data are in `%LOCALAPPDATA%\Tunely\soloist`; your Soloist key is stored there by Soloist itself.
 - The app talks to Spotify and GitHub (update check). When Spotify has no lyrics for a song, it sends the title, artist, album and length to lrclib.net.
 
 ## Build
@@ -90,6 +104,7 @@ Keep `Cargo.lock` in the repository: it pins `vergen` 9.0.6, without which libre
 - Player: [librespot](https://github.com/librespot-org/librespot) through the [crmne/librespot](https://github.com/crmne/librespot) fork (fixes for audio keys that Spotify refuses)
 - Equalizer, limiter and resampler: adapted from [Spotifast](https://github.com/crmne/spotifast) (MIT)
 - Lyrics: Spotify, with [LRCLIB](https://lrclib.net) as a fallback
+- Optional playback engine: [Spotify Soloist](https://developer.spotify.com/documentation/soloist), downloaded by the user from Spotify under Spotify's terms
 - Interface: [egui / eframe](https://github.com/emilk/egui), Google Sans Flex (Material 3 Expressive look), Inter as a fallback
 
 ## License
@@ -110,7 +125,9 @@ Lekki klient Spotify dla Windows i Linuksa: wbudowany odtwarzacz, korektor, sync
 - **Spotify Connect** – stan odtwarzania wypychany przez Spotify (także z telefonu czy głośnika), bez ciągłego odpytywania
 - **Korektor** dziesięciopasmowy z presetami
 - **Panel z prawej** – kolejka, ostatnie, teksty (Spotify, a w razie braku LRCLIB) i urządzenia z wyborem wyjścia audio
-- Pełny ekran z okładką i tekstem, kolory dopasowane do okładki, motyw ciemny i jasny, polski i angielski
+- Pełny ekran z okładką i tekstem, kolory dopasowane do okładki (**Dynamic** albo **Full Dynamic** z tłem z trybu tekstu pod całą aplikacją), motyw ciemny i jasny, polski i angielski
+- **Zasobnik** (Windows) – po zamknięciu okna muzyka gra dalej przy zegarze
+- **Soloist** – drugi silnik (odtwarzacz od Spotify) dla kont, na których wbudowany nie gra: **Ustawienia → Odtwarzanie → Silnik odtwarzania**, potem pobierz program, wklej własny klucz i raz sparuj w aplikacji Spotify
 - **Aktualizacje** – przy starcie aplikacja pyta GitHuba, a przy nowej wersji obok nazwy pojawia się przycisk **Update** (nic nie instaluje się bez kliknięcia)
 
 Interfejs jest natywny (Rust + egui), bez przeglądarki WebView2: cała aplikacja to jeden proces zajmujący ok. 140 MB RAM

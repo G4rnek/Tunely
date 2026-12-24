@@ -90,7 +90,7 @@ fn round_play(ui: &mut Ui, playing: bool, busy: bool, blob: bool, size: f32, tip
         let (mut spin, last): (f32, f64) = ui.ctx().data(|d| d.get_temp(spin_id)).unwrap_or((0.0, now));
         if playing {
             spin += (now - last).clamp(0.0, 0.05) as f32 * 0.4;
-            ui.ctx().request_repaint();
+            next_frame(ui.ctx());
         }
         ui.ctx().data_mut(|d| d.insert_temp(spin_id, (spin, now)));
         let points: Vec<egui::Pos2> = (0..N)
@@ -118,7 +118,7 @@ fn round_play(ui: &mut Ui, playing: bool, busy: bool, blob: bool, size: f32, tip
         let dt = (now - last).clamp(0.0, 0.05) as f32;
         if playing && !busy {
             spin += dt * 0.5 * m;
-            ui.ctx().request_repaint();
+            next_frame(ui.ctx());
         } else if spin.abs() > 0.0005 {
             // pauza: obrót płynnie wraca w drugą stronę
             spin *= (-dt * 5.0).exp();
@@ -149,7 +149,7 @@ fn round_play(ui: &mut Ui, playing: bool, busy: bool, blob: bool, size: f32, tip
             let c = rect.center() + egui::vec2((k as f32 - 1.0) * size * 0.2, -lift * size * 0.14);
             ui.painter().circle_filled(c, size * 0.065 * (1.0 + 0.25 * lift), glyph_color.gamma_multiply(0.55 + 0.45 * lift));
         }
-        ui.ctx().request_repaint();
+        next_frame(ui.ctx());
     } else {
         let glyph = if playing { icon::PAUSE } else { icon::PLAY };
         paint(ui.painter(), rect.center() + egui::vec2(if playing { 0.0 } else { size * 0.02 }, 0.0), size * 0.42, glyph, glyph_color);
@@ -446,7 +446,7 @@ pub fn spinner_at(ui: &Ui, p: &Palette, rect: Rect) {
         })
         .collect();
     gradient_fill(ui.painter(), &points, |_| p.accent);
-    ui.ctx().request_repaint();
+    next_frame(ui.ctx());
 }
 
 /// Okładka (albo zastępcza ikona, gdy jej nie ma lub jeszcze się wczytuje).
@@ -473,13 +473,18 @@ pub fn paint_cover(ui: &Ui, p: &Palette, images: &mut Images, url: Option<&str>,
 pub fn paint_art(ui: &Ui, p: &Palette, images: &mut Images, url: Option<&str>, rect: Rect, radius: f32, round: bool, glyph: &str) {
     let radius = if round { (rect.width() / 2.0).min(255.0) as u8 } else { radius.round() as u8 };
     let pixels = (rect.width() * ui.ctx().pixels_per_point()).ceil() as u32;
-    if let Some(texture) = url.and_then(|u| images.get(u, pixels.clamp(64, 640))) {
+    let texture = url.and_then(|u| images.get(u, pixels.clamp(64, 640)));
+    // dopiero co pobrana okładka wyłania się z pustego pola; ta z pamięci jest widoczna od razu
+    let shown = url.map_or(0.0, |u| ui.ctx().animate_bool_with_time(egui::Id::new(("art-fade", u)), texture.is_some(), 0.25));
+    if shown < 1.0 {
+        ui.painter().rect_filled(rect, CornerRadius::same(radius), p.card2);
+        paint(ui.painter(), rect.center(), (rect.width() * 0.36).clamp(12.0, 64.0), glyph, p.faint.gamma_multiply(1.0 - shown));
+    }
+    if let Some(texture) = texture {
         egui::Image::from_texture(SizedTexture::new(texture.id(), rect.size()))
             .corner_radius(CornerRadius::same(radius))
+            .tint(Color32::WHITE.gamma_multiply(shown))
             .paint_at(ui, rect);
-    } else {
-        ui.painter().rect_filled(rect, CornerRadius::same(radius), p.card2);
-        paint(ui.painter(), rect.center(), (rect.width() * 0.36).clamp(12.0, 64.0), glyph, p.faint);
     }
 }
 
@@ -880,7 +885,7 @@ fn bar_impl(ui: &mut Ui, p: &Palette, value: f32, width: f32, wave: Option<bool>
         phase += (now - last).clamp(0.0, 0.05) as f32 * 5.0 * amp;
         ui.ctx().data_mut(|d| d.insert_temp(phase_id, (phase, now)));
         if amp > 0.001 {
-            ui.ctx().request_repaint();
+            next_frame(ui.ctx());
         }
         let start = track.left() + 2.5;
         let len = (left_end - start).max(0.0);
@@ -1024,6 +1029,45 @@ pub fn empty(ui: &mut Ui, p: &Palette, text: &str) {
     ui.add_space(40.0);
 }
 
+/// Puste kafelki na czas ładowania: nagłówek i karty dokładnie tam, gdzie pojawią się prawdziwe
+/// (te same wymiary co `grid`), więc po wczytaniu nic nie przeskakuje.
+pub fn skeleton_grid(ui: &mut Ui, p: &Palette, rows: usize) {
+    let phase = (ui.input(|i| i.time) as f32 / 1.4).fract();
+    let width = ui.available_width();
+    let gap = 14.0;
+    let cols = ((width.max(160.0) + gap) / (160.0 + gap)).floor().max(1.0) as usize;
+    let size = (width.max(160.0) - gap * (cols as f32 - 1.0)) / cols as f32;
+    let card_h = size + 49.75;
+    // połysk przesuwa się po całej stronie naraz (jeden wspólny, a nie osobny w każdym kafelku)
+    let left = ui.cursor().left();
+    let shim = |r: Rect, radius: f32| -> egui::Shape {
+        hgradient_rect(r, radius, |u| {
+            let x = (r.left() + u * r.width() - left) / width.max(1.0);
+            let near = 1.0 - ((x - (phase * 1.6 - 0.3)).abs() / 0.3).min(1.0);
+            lerp_color(p.card2, p.hover, ease(near))
+        })
+    };
+    ui.add_space(24.0);
+    let (head, _) = ui.allocate_exact_size(egui::vec2(width, 28.8), Sense::hover());
+    ui.painter().add(shim(Rect::from_min_size(head.min + egui::vec2(0.0, 4.0), egui::vec2(190.0, 21.0)), 10.0));
+    ui.add_space(12.0);
+    let (area, _) = ui.allocate_exact_size(egui::vec2(width, rows as f32 * card_h + rows.saturating_sub(1) as f32 * gap), Sense::hover());
+    for i in 0..rows * cols {
+        let at = area.min + egui::vec2((i % cols) as f32 * (size + gap), (i / cols) as f32 * (card_h + gap));
+        let card = Rect::from_min_size(at, egui::vec2(size, card_h));
+        if !ui.is_rect_visible(card) {
+            continue;
+        }
+        ui.painter().rect_filled(card, CornerRadius::same(super::theme::radius::XL), p.card);
+        let art = size - 26.0;
+        let cover = Rect::from_min_size(card.min + egui::vec2(13.0, 13.0), egui::vec2(art, art));
+        ui.painter().add(shim(cover, 14.0));
+        ui.painter().add(shim(Rect::from_min_size(egui::pos2(cover.left(), cover.bottom() + 14.0), egui::vec2(art * 0.72, 12.0)), 6.0));
+        ui.painter().add(shim(Rect::from_min_size(egui::pos2(cover.left(), cover.bottom() + 34.0), egui::vec2(art * 0.45, 10.0)), 5.0));
+    }
+    next_frame(ui.ctx());
+}
+
 /// `.list.loading`: karta z pięcioma wierszami-szkieletami (kwadrat 40 px i dwa paski
 /// z przesuwającym się połyskiem).
 pub fn skeleton(ui: &mut Ui, p: &Palette, rows: usize) {
@@ -1054,7 +1098,7 @@ pub fn skeleton(ui: &mut Ui, p: &Palette, rows: usize) {
         ui.painter().add(shim(line1, 6.0));
         ui.painter().add(shim(line2, 6.0));
     }
-    ui.ctx().request_repaint();
+    next_frame(ui.ctx());
 }
 /// Pole tekstowe w zaokrąglonej ramce z ikoną lupy.
 pub fn search_field(ui: &mut Ui, p: &Palette, text: &mut String, hint: &str, width: f32, id: &str) -> Response {
@@ -1072,6 +1116,16 @@ pub fn searchbox(ui: &mut Ui, p: &Palette, text: &mut String, hint: &str, size: 
 /// Pole tekstowe z podanym tłem (`.field`: tło card2, 40 px).
 #[allow(clippy::too_many_arguments)]
 pub fn input_box(ui: &mut Ui, p: &Palette, text: &mut String, hint: &str, size: Vec2, radius: u8, glyph: bool, fill: Color32, id: &str) -> Response {
+    text_box(ui, p, text, hint, size, radius, glyph, fill, id, false)
+}
+
+/// Pole na tajną wartość (kropki zamiast znaków), w kształcie przycisków obok.
+pub fn secret_box(ui: &mut Ui, p: &Palette, text: &mut String, hint: &str, width: f32, id: &str) -> Response {
+    text_box(ui, p, text, hint, egui::vec2(width, 38.0), super::theme::radius::FULL, false, p.card2, id, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn text_box(ui: &mut Ui, p: &Palette, text: &mut String, hint: &str, size: Vec2, radius: u8, glyph: bool, fill: Color32, id: &str, secret: bool) -> Response {
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let edit_id = ui.make_persistent_id(id);
     let focused = ui.memory(|m| m.has_focus(edit_id));
@@ -1102,6 +1156,7 @@ pub fn input_box(ui: &mut Ui, p: &Palette, text: &mut String, hint: &str, size: 
     let response = inner.add(
         egui::TextEdit::singleline(text)
             .id(edit_id)
+            .password(secret)
             .hint_text(RichText::new(hint).color(p.muted).font(font.clone()))
             .font(font)
             .text_color(p.text)
@@ -1167,4 +1222,21 @@ pub fn icon_label(ui: &mut Ui, glyph: &str, size: f32, color: Color32) -> Respon
 /// Nieaktywna część toru suwaka: wyraźnie jaśniejsza od tła.
 pub fn track_color(p: &Palette) -> Color32 {
     p.text.gamma_multiply(0.22)
+}
+
+static FPS: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(60);
+
+pub fn set_fps(value: u16) {
+    FPS.store(value.clamp(30, 120), std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn fps() -> u16 {
+    FPS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Następna klatka animacji, która trwa, dopóki gra muzyka lub coś się wczytuje: tyle na sekundę,
+/// ile wybrano w ustawieniach, a nie tyle, ile odświeża monitor.
+pub fn next_frame(ctx: &egui::Context) {
+    // o 2 ms krócej: resztę i tak doczeka synchronizacja z monitorem
+    ctx.request_repaint_after(std::time::Duration::from_millis(1000 / u64::from(fps()) - 2));
 }

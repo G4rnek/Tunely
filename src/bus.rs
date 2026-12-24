@@ -10,12 +10,16 @@ pub enum Event {
     PlayerStopped,
     /// Stan Spotify Connect wypchnięty przez serwer: co gra, gdzie i jakie są urządzenia.
     Connect(Value),
+    /// Stan Soloista (`installed`, `key`, `state`, `error`), zob. `App::soloist_status`.
+    Soloist(Value),
     /// Klawisz multimedialny lub panel Windows (`play`, `pause`, `toggle`, `next`, `prev`).
     Media(&'static str),
     /// Postęp pobierania aktualizacji w procentach.
     Update(u64),
     /// Aplikacja ma się zamknąć (np. po zainstalowaniu aktualizacji).
     Quit,
+    /// Pokaż okno (ikona w zasobniku albo drugie uruchomienie).
+    Show,
 }
 
 #[derive(Clone)]

@@ -46,3 +46,9 @@ through the [crmne/librespot](https://github.com/crmne/librespot) fork that [Spo
 
 src/session_reads.rs reads playlists, the library, albums and artists over the player session. Its approach and parts of its code are adapted from
 [Spotifast](https://github.com/crmne/spotifast) (MIT License, Copyright (c) 2026 Carmine Paolino, text above).
+
+## Soloist support
+
+The optional Soloist engine talks to it through [tokio-tungstenite](https://github.com/snapview/tokio-tungstenite) (MIT) and
+[futures-util](https://github.com/rust-lang/futures-rs) (MIT / Apache-2.0). Spotify Soloist itself is Spotify's program: it is not included in
+this repository or its releases, the user downloads it from Spotify and accepts Spotify's terms.

@@ -10,16 +10,50 @@ fn previous_pid() -> Option<u32> {
 
 #[cfg(windows)]
 mod imp {
-    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM};
     use windows_sys::Win32::System::Threading::{
         CreateMutexW, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, SW_RESTORE, SetForegroundWindow, ShowWindow,
+        ASFW_ANY, AllowSetForegroundWindow, PostMessageW, RegisterWindowMessageW, EnumWindows, FindWindowW, GetPropW, IsIconic, SW_RESTORE, SW_SHOW, SetForegroundWindow, SetPropW, ShowWindow,
     };
+
+    const MARK: &str = "Tunely.MainWindow";
 
     fn wide(text: &str) -> Vec<u16> {
         text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// Oznacza główne okno, żeby druga kopia mogła je znaleźć.
+    pub fn mark_window(window: *mut std::ffi::c_void) {
+        let name = wide(MARK);
+        // SAFETY: uchwyt okna pochodzi od winit, a nazwa jest zakończona zerem.
+        unsafe { SetPropW(window, name.as_ptr(), 1 as HANDLE) };
+    }
+
+    unsafe extern "system" fn find_marked(window: HWND, found: LPARAM) -> i32 {
+        let name = wide(MARK);
+        // SAFETY: `found` to wskaźnik na zmienną z `main_window`, żywą przez całe wyliczanie.
+        unsafe {
+            if GetPropW(window, name.as_ptr()).is_null() {
+                return 1;
+            }
+            *(found as *mut HWND) = window;
+        }
+        0
+    }
+
+    fn main_window() -> HWND {
+        let mut found: HWND = std::ptr::null_mut();
+        // SAFETY: funkcja zwrotna zapisuje tylko do `found`.
+        unsafe { EnumWindows(Some(find_marked), &raw mut found as LPARAM) };
+        if found.is_null() {
+            // starsza, jeszcze działająca wersja nie ma znacznika
+            let title = wide("Tunely");
+            // SAFETY: tytuł jest zakończony zerem.
+            found = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
+        }
+        found
     }
 
     /// Po aktualizacji czeka (najwyżej 15 s), aż poprzednia wersja całkiem się zamknie.
@@ -59,10 +93,13 @@ mod imp {
             }
             if GetLastError() == ERROR_ALREADY_EXISTS {
                 CloseHandle(handle);
-                let title = wide("Tunely");
-                let window = FindWindowW(std::ptr::null(), title.as_ptr());
-                if !window.is_null() {
-                    ShowWindow(window, SW_RESTORE);
+                let window = main_window();
+                if !window.is_null() && !GetPropW(window, wide(MARK).as_ptr()).is_null() {
+                    AllowSetForegroundWindow(ASFW_ANY);
+                    PostMessageW(window, RegisterWindowMessageW(wide("Tunely.Show").as_ptr()), 0, 0);
+                } else if !window.is_null() {
+                    // SW_RESTORE na zmaksymalizowanym oknie by je zmniejszyło
+                    ShowWindow(window, if IsIconic(window) != 0 { SW_RESTORE } else { SW_SHOW });
                     SetForegroundWindow(window);
                 }
                 return None;
@@ -104,3 +141,5 @@ mod imp {
 }
 
 pub use imp::{acquire, wait_for_previous};
+#[cfg(windows)]
+pub use imp::mark_window;

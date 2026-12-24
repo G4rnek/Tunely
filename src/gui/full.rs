@@ -1,4 +1,4 @@
-﻿//! Pełny ekran, odwzorowany z pierwotnej wersji: rozmyte tło z płynną zmianą i winietą, okładka ze
+//! Pełny ekran, odwzorowany z pierwotnej wersji: rozmyte tło z płynną zmianą i winietą, okładka ze
 //! sprężynującą zmianą utworu, tekst piosenki wsuwany z boku, linie z płynnym skalowaniem i przewijaniem.
 //! Pasek odtwarzacza zostaje na dole, tak jak w oryginale (`inset: 0 0 var(--playerh)`).
 
@@ -97,17 +97,76 @@ fn progress(now: f64, since: f64, seconds: f64) -> f32 {
     (((now - since) / seconds) as f32).clamp(0.0, 1.0)
 }
 
+/// Poziomy z wyjścia audio, którymi porusza się płynne tło.
+fn listen(st: &mut State, playing: bool, now: f64) {
+    // tło i fala reagują na to, co gra: 8 pasm z wyjścia audio, normalizowanych do bieżącego szczytu
+    // (cichy i głośny utwór reagują podobnie), z szybkim narastaniem i wolnym opadaniem
+    let dt = ((now - st.beat_last) as f32).clamp(0.0, 0.05);
+    st.beat_last = now;
+    let raw = if playing { crate::output::bands() } else { [0.0; 8] };
+    for i in 0..8 {
+        st.bpeak[i] = raw[i].max(st.bpeak[i] * (1.0 - 0.15 * dt)).max(0.004);
+        let n = (raw[i] / st.bpeak[i]).clamp(0.0, 1.0).powf(1.5);
+        let tau = if n > st.bnorm[i] { 0.02 } else { 0.11 };
+        st.bnorm[i] += (n - st.bnorm[i]) * (1.0 - (-dt / tau).exp());
+    }
+    // wykres: jedna wspólna normalizacja, więc bas po lewej jest najwyższy, a wysokie tony po prawej niższe
+    const TILT: [f32; 8] = [1.0, 1.0, 1.2, 1.6, 2.0, 2.4, 2.8, 3.2];
+    let top = raw.iter().zip(TILT).map(|(r, t)| r * t).fold(0.0f32, f32::max);
+    st.dpeak = top.max(st.dpeak * (1.0 - 0.15 * dt)).max(0.004);
+    for i in 0..8 {
+        st.dbands[i] = (raw[i] * TILT[i] / st.dpeak).clamp(0.0, 1.0);
+    }
+    let bn = st.bnorm;
+    let avg = |r: std::ops::Range<usize>| bn[r.clone()].iter().sum::<f32>() / r.len() as f32;
+    st.beat = [avg(0..3), avg(3..6), avg(6..8)];
+}
+
+/// Motyw „Full Dynamic”: to samo tło co przy tekście, pod całym programem, ale nieruchome (nie obciąża
+/// karty); rusza się dopiero w trybie z tekstem.
+pub fn backdrop(g: &mut Gui, ui: &mut egui::Ui) {
+    let ctx = ui.ctx().clone();
+    let now = ui.input(|i| i.time);
+    let id = Id::new("backdrop-state");
+    let mut st: State = ctx.data_mut(|d| d.get_temp(id)).unwrap_or_default();
+    let item = g.now.item.clone();
+    let url = item.as_ref().and_then(|i| data::cover(i, 64));
+    let pal = url.as_ref().and_then(|u| g.images.color(u)).map(|c| c.pal);
+    // po zmianie utworu kolory przechodzą przez chwilę także na pauzie
+    if url != st.bg_cur {
+        st.bg_cur = url;
+        st.swap = now;
+    }
+    let dt = ((now - st.beat_last) as f32).clamp(0.0, 0.05);
+    st.beat_last = now;
+    let screen = ctx.content_rect();
+    let radius = CornerRadius::same(super::window_radius(&ctx));
+    ui.painter().rect_filled(screen, radius, BASE);
+    let flowing = liquid(ui, &mut st, pal, false, dt, screen, 1.0, 0.9, g.config.blur);
+    ui.painter().add(flowing);
+    ui.painter().add(vignette(screen));
+    // przyciemniamy tylko przy białej okładce (jedna warstwa na całe okno); poza tym tło jest tak jasne
+    // jak w trybie z tekstem
+    let dim = (90.0 * whiteness(st.liq_pal)) as u8;
+    ui.painter().rect_filled(screen, radius, Color32::from_black_alpha(dim));
+    // klatki tylko na czas przejścia kolorów (nowy utwór albo dopiero co wczytana okładka)
+    let changing = match (pal, st.liq_pal) {
+        (Some(to), Some(at)) => (0..5).any(|i| (f32::from(to[i].r()) - at[i][0]).abs() + (f32::from(to[i].g()) - at[i][1]).abs() + (f32::from(to[i].b()) - at[i][2]).abs() > 3.0),
+        _ => false,
+    };
+    if changing || now - st.swap < 2.0 {
+        widgets::next_frame(&ctx);
+    }
+    ctx.data_mut(|d| d.insert_temp(id, st));
+}
+
 pub fn show(g: &mut Gui, ui: &mut egui::Ui) {
     let p = g.p;
-    // tylko w tym trybie pasek odtwarzacza bierze odcień z okładki (poza nim zostaje szary)
-    let tinted = g
-        .now
-        .item
-        .as_ref()
-        .and_then(|i| data::cover(i, 64))
-        .and_then(|u| g.images.color(&u))
-        .map(|c| super::theme::Palette::from_cover(true, c.hue, c.sat).side)
-        .unwrap_or(p.side);
+    // miejsce na tło pod wszystkim (także pod paskiem odtwarzacza); wypełniamy je niżej
+    let root = ui.painter().clone();
+    let under = root.add(egui::Shape::Noop);
+    let mist = root.add(egui::Shape::Noop);
+    let foot = root.add(egui::Shape::Noop);
     let ctx = ui.ctx().clone();
     let now = ui.input(|i| i.time);
 
@@ -116,7 +175,7 @@ pub fn show(g: &mut Gui, ui: &mut egui::Ui) {
     if !g.os_full || !g.full {
         egui::Panel::bottom("player")
             .exact_size(96.0)
-            .frame(egui::Frame::new().fill(tinted).inner_margin(egui::Margin::symmetric(18, 0)).corner_radius({
+            .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(18, 0)).corner_radius({
                 // Linux: dolne rogi okna zaokrąglone jak reszta okna
                 let r = super::window_radius(&ctx);
                 CornerRadius { nw: 0, ne: 0, sw: r, se: r }
@@ -149,8 +208,7 @@ pub fn show(g: &mut Gui, ui: &mut egui::Ui) {
 
     // krycie tła jak w reszcie aplikacji (suwak przezroczystości): pod spodem prześwituje akryl
     let glass = 1.0_f32;
-    let top = super::window_radius(&ctx);
-    egui::CentralPanel::default().frame(egui::Frame::new().fill(BASE).corner_radius(CornerRadius { nw: top, ne: top, sw: 0, se: 0 })).show(ui, |ui| {
+    egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| {
         let screen = ui.max_rect();
         let painter = ui.painter_at(screen);
         let item = g.now.item.clone();
@@ -163,31 +221,13 @@ pub fn show(g: &mut Gui, ui: &mut egui::Ui) {
             st.bg_cur = url.clone();
             st.bg_since = f64::MAX;
         }
-        // tło i fala reagują na to, co gra: 8 pasm z wyjścia audio, normalizowanych do bieżącego szczytu
-        // (cichy i głośny utwór reagują podobnie), z szybkim narastaniem i wolnym opadaniem
         let dt = ((now - st.beat_last) as f32).clamp(0.0, 0.05);
-        st.beat_last = now;
-        let raw = if g.now.playing { crate::output::bands() } else { [0.0; 8] };
-        for i in 0..8 {
-            st.bpeak[i] = raw[i].max(st.bpeak[i] * (1.0 - 0.15 * dt)).max(0.004);
-            let n = (raw[i] / st.bpeak[i]).clamp(0.0, 1.0).powf(1.5);
-            let tau = if n > st.bnorm[i] { 0.02 } else { 0.11 };
-            st.bnorm[i] += (n - st.bnorm[i]) * (1.0 - (-dt / tau).exp());
-        }
-        // wykres: jedna wspólna normalizacja, więc bas po lewej jest najwyższy, a wysokie tony po prawej niższe
-        const TILT: [f32; 8] = [1.0, 1.0, 1.2, 1.6, 2.0, 2.4, 2.8, 3.2];
-        let top = raw.iter().zip(TILT).map(|(r, t)| r * t).fold(0.0f32, f32::max);
-        st.dpeak = top.max(st.dpeak * (1.0 - 0.15 * dt)).max(0.004);
-        for i in 0..8 {
-            st.dbands[i] = (raw[i] * TILT[i] / st.dpeak).clamp(0.0, 1.0);
-        }
+        listen(&mut st, g.now.playing, now);
         let bn = st.bnorm;
-        let avg = |r: std::ops::Range<usize>| bn[r.clone()].iter().sum::<f32>() / r.len() as f32;
-        st.beat = [avg(0..3), avg(3..6), avg(6..8)];
-        // ciągłe odświeżanie, ale najwyżej ~60 kl./s (nie tyle, ile monitor 144 Hz), żeby nie mielić karty graficznej
+        // ciągłe odświeżanie, ale tylko tyle razy na sekundę, ile wybrano w ustawieniach
         // zminimalizowane okno: nic się nie odświeża (wróci samo po przywróceniu okna)
         if !ctx.input(|i| i.viewport().minimized.unwrap_or(false)) {
-            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+            widgets::next_frame(&ctx);
         }
         // tło jak w pierwotnej wersji: rozmyta okładka (płótno -15 % / -25 %, 130 % × 150 %),
         // nowa wyłania się na poprzedniej przez 1,1 s; bez ruchu
@@ -205,8 +245,10 @@ pub fn show(g: &mut Gui, ui: &mut egui::Ui) {
             .and_then(|u| g.images.color(&u))
             .map(|c| c.pal);
         let _ = dim;
-        liquid(ui, &mut st, pal, g.now.playing, dt, screen, glass, 0.78 + 0.22 * flash);
-        vignette(&painter, screen);
+        let window = ctx.content_rect();
+        let flowing = liquid(ui, &mut st, pal, g.now.playing, dt, window, glass, 0.78 + 0.22 * flash, g.config.blur);
+        let base = egui::Shape::rect_filled(window, CornerRadius::same(super::window_radius(&ctx)), BASE);
+        root.set(under, egui::Shape::Vec(vec![base, flowing, vignette(window)]));
 
 
         // podpis trybu w lewym górnym rogu („Lyrics” / „Tekst”)
@@ -285,17 +327,16 @@ pub fn show(g: &mut Gui, ui: &mut egui::Ui) {
             let mut mesh = egui::Mesh::default();
             // równo zaokrąglony pierścień: łuki w narożnikach, promień maleje do środka
             let ring = |d: f32| -> Vec<egui::Pos2> {
-                let r = screen.shrink(d);
+                // całe okno, razem z miejscem pod paskiem: przyciemnienie kończy się dopiero na samym dole
+                let r = ctx.content_rect().shrink(d);
                 // jak liquid glass: im głębiej, tym bardziej zaokrąglony pierścień, więc rogi zanikają miękko, bez ukośnej kreski
                 let lim = (r.width() / 2.0).min(r.height() / 2.0).max(1.0);
                 let rad = (corner + 1.6 * d).min(lim);
-                // z paskiem na dole dolne narożniki przy samej krawędzi są proste, ale głębiej też się zaokrąglają
-                let rb = if g.os_full { rad } else { (0.5 + 1.6 * d).min(lim) };
                 let centers = [
                     (pos2(r.left() + rad, r.top() + rad), std::f32::consts::PI, rad),
                     (pos2(r.right() - rad, r.top() + rad), 1.5 * std::f32::consts::PI, rad),
-                    (pos2(r.right() - rb, r.bottom() - rb), 0.0, rb),
-                    (pos2(r.left() + rb, r.bottom() - rb), 0.5 * std::f32::consts::PI, rb),
+                    (pos2(r.right() - rad, r.bottom() - rad), 0.0, rad),
+                    (pos2(r.left() + rad, r.bottom() - rad), 0.5 * std::f32::consts::PI, rad),
                 ];
                 let mut v = Vec::with_capacity(4 * (ARC + 1));
                 for (c, a0, rad) in centers {
@@ -321,7 +362,7 @@ pub fn show(g: &mut Gui, ui: &mut egui::Ui) {
                     mesh.add_triangle(o + nx, i + nx, i + s);
                 }
             }
-            ui.painter().add(egui::Shape::mesh(mesh));
+            root.set(mist, egui::Shape::mesh(mesh));
         }
 
         // ── tekst piosenki ──
@@ -349,15 +390,23 @@ pub fn show(g: &mut Gui, ui: &mut egui::Ui) {
             top.add_triangle(0, 1, 2);
             top.add_triangle(0, 2, 3);
             painter.add(top);
-            let mut bottom = Mesh::default();
-            let a = Rect::from_min_size(pos2(screen.left(), screen.bottom() - h), vec2(screen.width(), h));
-            bottom.colored_vertex(a.left_top(), b);
-            bottom.colored_vertex(a.right_top(), b);
-            bottom.colored_vertex(a.right_bottom(), dark);
-            bottom.colored_vertex(a.left_bottom(), dark);
-            bottom.add_triangle(0, 1, 2);
-            bottom.add_triangle(0, 2, 3);
-            painter.add(bottom);
+            // dolne wygaszenie kończy się dopiero na krawędzi okna: nad paskiem leży na tekście,
+            // dalej (pod przyciskami paska) ciągnie się bez progu aż na sam dół
+            let edge = ctx.content_rect().bottom();
+            let from = screen.bottom() - h;
+            let mid = dark.gamma_multiply(h / (edge - from));
+            let band = |y0: f32, y1: f32, c0: Color32, c1: Color32| {
+                let mut m = Mesh::default();
+                m.colored_vertex(pos2(screen.left(), y0), c0);
+                m.colored_vertex(pos2(screen.right(), y0), c0);
+                m.colored_vertex(pos2(screen.right(), y1), c1);
+                m.colored_vertex(pos2(screen.left(), y1), c1);
+                m.add_triangle(0, 1, 2);
+                m.add_triangle(0, 2, 3);
+                m
+            };
+            painter.add(band(from, screen.bottom(), b, mid));
+            root.set(foot, egui::Shape::mesh(band(screen.bottom(), edge, mid, dark)));
         }
 
         // ── kolumna z okładką ──
@@ -366,14 +415,10 @@ pub fn show(g: &mut Gui, ui: &mut egui::Ui) {
         let wave_h = 64.0;
         let block = side_w + 16.0 + title_h + 6.0 + artist_h + 36.0 + wave_h;
         let top = content.center().y - block / 2.0;
-        // okładka delikatnie unosi się i opada, jak na wodzie
-        // wolny, miękki ruch; narasta od zera po wejściu, więc nie szarpie na starcie
-        let bob = (5.0 * (now * 0.9).sin() * f64::from(ease(progress(now, st.entered, 1.5)))) as f32;
         let art = Rect::from_min_size(pos2(side_x - side_w / 2.0, top), vec2(side_w, side_w));
         let t = progress(now, st.swap, 0.7);
         let (scale, alpha) = ((0.7 + 0.3 * spring(t)) * (1.0 - 0.3 * e), ease(t * 2.0) * (1.0 - e));
-        // tylko sama okładka unosi się; napisy i fala zostają w miejscu
-        let shown = Rect::from_center_size(art.center() + vec2(0.0, bob), art.size() * scale);
+        let shown = Rect::from_center_size(art.center(), art.size() * scale);
         let radius = CornerRadius::same(18);
         painter.add(egui::epaint::Shadow { offset: [0, 24], blur: 32, spread: 0, color: Color32::from_black_alpha((150.0 * alpha) as u8) }.as_shape(shown, radius));
         match url.as_deref().and_then(|u| g.images.get(u, 640)) {
@@ -472,7 +517,7 @@ fn finish(ctx: &egui::Context, ui: &egui::Ui, painter: &egui::Painter, screen: R
 }
 
 /// Radialna winieta: przezroczysta w środku, 55 % czerni na brzegach.
-fn vignette(painter: &egui::Painter, r: Rect) {
+fn vignette(r: Rect) -> egui::Shape {
     const N: usize = 56;
     const RINGS: usize = 8;
     let c = pos2(r.left() + r.width() * 0.5, r.top() + r.height() * 0.4);
@@ -495,7 +540,7 @@ fn vignette(painter: &egui::Painter, r: Rect) {
             mesh.add_triangle(b, d, c2);
         }
     }
-    painter.add(mesh);
+    egui::Shape::mesh(mesh)
 }
 
 /// Tekst z czasami: aktywna linia rośnie i jaśnieje, a cała kolumna płynnie jedzie tak,
@@ -575,16 +620,21 @@ fn synced(g: &mut Gui, ui: &mut egui::Ui, painter: &egui::Painter, rect: Rect, w
         let pos = pos2(rect.left(), y + 10.0 + (h - 20.0 - galley.size().y) / 2.0 + drop);
         let origin = pos2(rect.left(), pos.y + h / 2.0 - 10.0);
         let xf = egui::emath::TSTransform::new(origin.to_vec2() * (1.0 - scale), scale);
-        // poświata jak mgła: gładka, rozmyta plama światła za każdym wierszem aktywnej linii (bez kopii liter,
-        // więc nic się nie dubluje), plus bardzo delikatna, ciasna aureola przy samych literach
+        // przy górnej i dolnej krawędzi listy linia gaśnie cała, zanim cokolwiek zdąży ją przeciąć
+        let edge = edge_fade(rect, pos.y, pos.y + galley.size().y);
+        opacity *= edge;
+        // tło z falistą obwódką za całą śpiewaną linią, plus delikatna, ciasna aureola przy samych literach
         let glow = opacity * on;
+        // ramka ma własne, szybsze wygaszanie: po zmianie wersu nie mogą świecić dwie naraz
+        let active = current == Some(i);
+        let boxed = edge * wave * ui.ctx().animate_value_with_time(Id::new(("full-box", uri, i)), if active { 1.0 } else { 0.0 }, if active { 0.22 } else { 0.08 });
+        if boxed > 0.02 {
+            let text_area = galley.rows.iter().fold(Rect::NOTHING, |all, row| all.union(row.rect()));
+            let mut s = scalloped(text_area.translate(pos.to_vec2()).expand2(vec2(20.0, 9.0)), boxed, whiteness(st.liq_pal));
+            s.transform(xf);
+            painter.add(s);
+        }
         if glow > 0.02 {
-            for row in &galley.rows {
-                let r = row.rect().translate(pos.to_vec2());
-                let mut s = fog(r, 44.0, 0.09 * glow);
-                s.transform(xf);
-                painter.add(s);
-            }
             for k in 0..8 {
                 let ang = k as f32 / 8.0 * std::f32::consts::TAU;
                 let mut s = egui::Shape::galley(pos + vec2(ang.cos(), ang.sin()) * 1.4, galley.clone(), Color32::WHITE.gamma_multiply(glow * 0.05));
@@ -599,6 +649,11 @@ fn synced(g: &mut Gui, ui: &mut egui::Ui, painter: &egui::Painter, rect: Rect, w
     if let Some(at) = seek {
         g.seek(at);
     }
+}
+
+/// Krycie linii tekstu zależnie od odległości od krawędzi listy: 0, gdy jej dotyka, 1 od 70 px w głąb.
+fn edge_fade(list: Rect, top: f32, bottom: f32) -> f32 {
+    ease(((top - list.top()).min(list.bottom() - bottom) / 70.0).clamp(0.0, 1.0))
 }
 
 /// Miękka plama światła wokół prostokąta: zaokrąglony prostokąt, którego krycie spada gładko do zera
@@ -649,6 +704,89 @@ fn fog(rect: Rect, spread: f32, alpha: f32) -> egui::Shape {
     egui::Shape::mesh(mesh)
 }
 
+/// Ile bieli jest w tle (0–1): po najjaśniejszym z kolorów, z których liczone jest płynne tło.
+pub fn whiteness(pal: Option<[[f32; 3]; 5]>) -> f32 {
+    let lightest = pal.iter().flatten().map(|c| (0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]) / 255.0).fold(0.0, f32::max);
+    ((lightest - 0.55) / 0.2).clamp(0.0, 1.0)
+}
+
+/// Kolor podświetlenia: od jasnej mgiełki (biel o kryciu 46) do przyciemnienia przy białym tle
+/// (czerń o kryciu 130). Ten sam za śpiewaną linią i, w motywie Full Dynamic, pod zaznaczeniami.
+pub fn box_fill(white: f32, k: f32) -> Color32 {
+    let light = (46.0 * (1.0 - white) * k) as u8;
+    Color32::from_rgba_premultiplied(light, light, light, ((46.0 + 84.0 * white) * k) as u8)
+}
+
+/// Zaokrąglony prostokąt z drobnymi falkami na brzegu, w jednym kolorze: jasnym,
+/// a przy białych okładkach ciemnym (`white` 0–1), żeby biały tekst było widać.
+fn scalloped(rect: Rect, alpha: f32, white: f32) -> egui::Shape {
+    const BUMP: f32 = 2.5;
+    const PERIOD: f32 = 14.0;
+    let radius = 26.0_f32.min(rect.height() / 2.0).min(rect.width() / 2.0);
+    let (w, h) = (rect.width() - 2.0 * radius, rect.height() - 2.0 * radius);
+    let quarter = std::f32::consts::FRAC_PI_2 * radius;
+    let length = 2.0 * (w + h) + 4.0 * quarter;
+    // całkowita liczba falek, żeby obwódka domknęła się bez szwu
+    let waves = (length / PERIOD).round().max(1.0);
+    let count = (waves * 8.0) as usize;
+    let mut points = Vec::with_capacity(count);
+    for i in 0..count {
+        let mut s = i as f32 / count as f32 * length;
+        // boki i rogi po kolei: góra, prawy górny, prawy, prawy dolny, dół, lewy dolny, lewy, lewy górny
+        let sides = [w, quarter, h, quarter, w, quarter, h, quarter];
+        let mut part = 0;
+        while part < 7 && s > sides[part] {
+            s -= sides[part];
+            part += 1;
+        }
+        let corner = |cx: f32, cy: f32, from: f32| {
+            let a = from + s / radius.max(1.0);
+            let normal = vec2(a.cos(), a.sin());
+            (pos2(cx, cy) + normal * radius, normal)
+        };
+        use std::f32::consts::{FRAC_PI_2, PI};
+        let (at, normal) = match part {
+            0 => (pos2(rect.left() + radius + s, rect.top()), vec2(0.0, -1.0)),
+            1 => corner(rect.right() - radius, rect.top() + radius, -FRAC_PI_2),
+            2 => (pos2(rect.right(), rect.top() + radius + s), vec2(1.0, 0.0)),
+            3 => corner(rect.right() - radius, rect.bottom() - radius, 0.0),
+            4 => (pos2(rect.right() - radius - s, rect.bottom()), vec2(0.0, 1.0)),
+            5 => corner(rect.left() + radius, rect.bottom() - radius, FRAC_PI_2),
+            6 => (pos2(rect.left(), rect.bottom() - radius - s), vec2(-1.0, 0.0)),
+            _ => corner(rect.left() + radius, rect.top() + radius, PI),
+        };
+        let phase = i as f32 / count as f32 * waves * PI;
+        // gładka fala (bez ostrych dołków)
+        points.push((at, BUMP * phase.sin().powi(2), normal));
+    }
+    // jedna siatka bez nakładających się kawałków: jednolite wypełnienie (bez obwódki) i wygładzony brzeg.
+    // Kreska z `closed_line` na tak drobnej fali wyrzucała ostre kolce w głąb ramki (prążki).
+    let k = alpha.clamp(0.0, 1.0);
+    let fill = box_fill(white, k);
+    // (odsunięcie od brzegu, kolor) kolejnych pierścieni
+    let rings = [(None, fill), (Some(-0.5), fill), (Some(0.5), Color32::TRANSPARENT)];
+    let mut mesh = Mesh::default();
+    mesh.colored_vertex(rect.center(), fill);
+    for (offset, color) in rings {
+        for (base, wave, normal) in &points {
+            // `None`: bez fali, żeby środek był wypukły (wachlarz po fali nakładał trójkąty na siebie)
+            let out = offset.map_or(-4.0, |o| *wave + o);
+            mesh.colored_vertex(*base + *normal * out, color);
+        }
+    }
+    let n = count as u32;
+    for i in 0..n {
+        let j = (i + 1) % n;
+        mesh.add_triangle(0, 1 + i, 1 + j);
+        for ring in 0..rings.len() as u32 - 1 {
+            let (a, b) = (1 + ring * n, 1 + (ring + 1) * n);
+            mesh.add_triangle(a + i, b + i, b + j);
+            mesh.add_triangle(a + i, b + j, a + j);
+        }
+    }
+    egui::Shape::mesh(mesh)
+}
+
 fn line_text(text: &str) -> &str {
     if text.trim().is_empty() { "♪" } else { text }
 }
@@ -672,7 +810,7 @@ fn plain(ui: &mut egui::Ui, rect: Rect, l: &super::Lyrics, view: Rect) {
 /// liczone na karcie graficznej (własny shader GLSL). Bas przyspiesza przepływ, mocniej zawija
 /// smugi i rozjaśnia pole; na pauzie ruch łagodnie zamiera.
 #[allow(clippy::too_many_arguments)]
-fn liquid(ui: &egui::Ui, st: &mut State, pal: Option<[Color32; 5]>, playing: bool, dt: f32, rect: Rect, alpha: f32, flash: f32) {
+fn liquid(ui: &egui::Ui, st: &mut State, pal: Option<[Color32; 5]>, playing: bool, dt: f32, rect: Rect, alpha: f32, flash: f32, blur: f32) -> egui::Shape {
     // paleta przechodzi do nowej okładki przez ~1 s
     let target: [[f32; 3]; 5] = pal.map_or([[38.0, 38.0, 46.0]; 5], |p| p.map(|c| [c.r() as f32, c.g() as f32, c.b() as f32]));
     let cur = st.liq_pal.get_or_insert(target);
@@ -695,9 +833,9 @@ fn liquid(ui: &egui::Ui, st: &mut State, pal: Option<[Color32; 5]>, playing: boo
     let speed_target = if playing { 0.35 + 0.9 * st.liq_swell } else { 0.0 };
     st.liq_speed += (speed_target - st.liq_speed) * (1.0 - (-dt / 0.6).exp());
     st.liq_t += dt * st.liq_speed;
-    let u = LiquidUniforms { time: st.liq_t, bass: st.liq_swell, colors, alpha, flash, now: ui.input(|i| i.time) };
+    let u = LiquidUniforms { time: st.liq_t, bass: st.liq_swell, colors, alpha, flash, blur, now: ui.input(|i| i.time) };
     let callback = eframe::egui_glow::CallbackFn::new(move |info, painter| draw_liquid(painter.gl(), info, &u));
-    ui.painter().add(egui::PaintCallback { rect, callback: std::sync::Arc::new(callback) });
+    egui::Shape::Callback(egui::PaintCallback { rect, callback: std::sync::Arc::new(callback) })
 }
 
 #[derive(Clone, Copy)]
@@ -707,6 +845,7 @@ struct LiquidUniforms {
     colors: [f32; 15],
     alpha: f32,
     flash: f32,
+    blur: f32,
     now: f64,
 }
 
@@ -718,6 +857,8 @@ struct LiquidGl {
     vao: eframe::glow::VertexArray,
     target: Option<(eframe::glow::Framebuffer, eframe::glow::Texture, i32, i32)>,
     last: f64,
+    /// Z czego policzono obecną teksturę (czas, bas, rozmycie, kolory): bez zmian nie liczymy od nowa.
+    drawn: [f32; 18],
 }
 
 // SAFETY: obiekty GL to tylko numery; używamy ich wyłącznie na wątku okna, w wywołaniu rysowania
@@ -752,9 +893,9 @@ pub fn release(ui: &egui::Ui) {
 /// Tworzone raz, przy pierwszym rysowaniu (None w środku = nie udało się, nie próbujemy ponownie).
 static LIQUID: std::sync::Mutex<Option<Option<LiquidGl>>> = std::sync::Mutex::new(None);
 
-/// Skala tekstury pola względem ekranu i jej odświeżanie.
+/// Skala tekstury pola względem ekranu: bez rozmycia i przy pełnym rozmyciu (mniej pikseli do policzenia).
 const LIQUID_SCALE: f32 = 0.45;
-const LIQUID_HZ: f64 = 60.0;
+const LIQUID_SCALE_BLURRED: f32 = 0.07;
 
 const LIQUID_VS: &str = r#"
 const vec2 V[3] = vec2[3](vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
@@ -776,6 +917,7 @@ uniform vec2 u_res;
 uniform float u_time;
 uniform float u_bass;
 uniform vec3 u_pal[5];
+uniform float u_blur;
 
 float hash(vec2 p) {
     p = fract(p * vec2(127.1, 311.7));
@@ -797,7 +939,8 @@ float fbm(vec2 p) {
     float amp = 0.5;
     mat2 rot = mat2(1.6, 1.2, -1.2, 1.6);
     for (int i = 0; i < 3; i++) {
-        v += amp * noise(p);
+        // rozmycie gasi drobne oktawy szumu (zostaje ich średnia, więc jasność się nie zmienia)
+        v += amp * mix(noise(p), 0.5, i == 0 ? 0.0 : u_blur);
         p = rot * p;
         amp *= 0.5;
     }
@@ -808,7 +951,7 @@ void main() {
     float t = u_time;
     // dwa poziomy zawinięcia: pole płynie po samym sobie, stąd marmurowe smugi
     vec2 q = vec2(fbm(p + 0.06 * t), fbm(p + vec2(5.2, 1.3) - 0.05 * t));
-    float warp = 3.6 + 1.6 * u_bass;
+    float warp = (3.6 + 1.6 * u_bass) * (1.0 - 0.4 * u_blur);
     vec2 r = vec2(fbm(p + warp * q + vec2(1.7, 9.2) + 0.15 * t), fbm(p + warp * q + vec2(8.3, 2.8) + 0.126 * t));
     float f = fbm(p + warp * r + 0.08 * t);
 
@@ -821,7 +964,7 @@ void main() {
     col *= (0.12 + 1.55 * shade) * (0.85 + 0.35 * u_bass);
     // jasne grzbiety smug, jak w marmurze
     col += u_pal[1] * smoothstep(0.68, 0.98, f) * 0.35;
-    o_col = vec4(clamp(col, 0.0, 1.0), 1.0);
+    o_col =vec4(clamp(col, 0.0, 1.0), 1.0);
 }
 "#;
 
@@ -849,7 +992,8 @@ fn draw_liquid(gl: &eframe::glow::Context, info: egui::PaintCallbackInfo, u: &Li
     }
     let Some(Some(res)) = guard.as_mut() else { return };
     let vp = info.viewport_in_pixels();
-    let (sw, sh) = (((vp.width_px as f32) * LIQUID_SCALE).max(1.0) as i32, ((vp.height_px as f32) * LIQUID_SCALE).max(1.0) as i32);
+    let scale = LIQUID_SCALE + (LIQUID_SCALE_BLURRED - LIQUID_SCALE) * u.blur;
+    let (sw, sh) = (((vp.width_px as f32) * scale).max(1.0) as i32, ((vp.height_px as f32) * scale).max(1.0) as i32);
     unsafe {
         // tekstura docelowa (od nowa przy zmianie rozmiaru okna)
         let mut fresh = false;
@@ -877,9 +1021,15 @@ fn draw_liquid(gl: &eframe::glow::Context, info: egui::PaintCallbackInfo, u: &Li
         let Some((fb, tex, _, _)) = res.target else { return };
         gl.bind_vertex_array(Some(res.vao));
 
-        // pole: tylko ~30 razy na sekundę, w połowie rozdzielczości
-        if fresh || u.now - res.last >= 1.0 / LIQUID_HZ || u.now < res.last {
+        // pole: najwyżej 60 razy na sekundę (mniej, gdy tak ustawiono), w zmniejszonej rozdzielczości
+        let hz = f64::from(widgets::fps().min(60));
+        let mut inputs = [u.time; 18];
+        inputs[1] = u.bass;
+        inputs[2] = u.blur;
+        inputs[3..].copy_from_slice(&u.colors);
+        if fresh || (inputs != res.drawn && (u.now - res.last >= 0.85 / hz || u.now < res.last)) {
             res.last = u.now;
+            res.drawn = inputs;
             let prev = gl.get_parameter_i32(glow::FRAMEBUFFER_BINDING);
             gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fb));
             gl.disable(glow::SCISSOR_TEST);
@@ -891,6 +1041,7 @@ fn draw_liquid(gl: &eframe::glow::Context, info: egui::PaintCallbackInfo, u: &Li
             gl.uniform_1_f32(loc("u_time").as_ref(), u.time);
             gl.uniform_1_f32(loc("u_bass").as_ref(), u.bass);
             gl.uniform_3_f32_slice(loc("u_pal").as_ref(), &u.colors);
+            gl.uniform_1_f32(loc("u_blur").as_ref(), u.blur);
             gl.draw_arrays(glow::TRIANGLES, 0, 3);
             // przywrócenie stanu, w którym egui rysuje
             gl.bind_framebuffer(glow::FRAMEBUFFER, std::num::NonZeroU32::new(prev as u32).map(glow::NativeFramebuffer));
@@ -951,5 +1102,45 @@ fn build_liquid(gl: &eframe::glow::Context) -> Option<LiquidGl> {
     let field = compile(gl, LIQUID_FS)?;
     let blit = compile(gl, BLIT_FS)?;
     let vao = unsafe { gl.create_vertex_array().ok()? };
-    Some(LiquidGl { field, blit, vao, target: None, last: f64::MIN })
+    Some(LiquidGl { field, blit, vao, target: None, last: f64::MIN, drawn: [f32::NAN; 18] })
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::*;
+
+    #[test]
+    fn frame_darkens_only_for_white_covers() {
+        assert_eq!(whiteness(Some([[120.0, 40.0, 60.0]; 5])), 0.0);
+        let mut pal = [[120.0, 40.0, 60.0]; 5];
+        pal[2] = [240.0, 240.0, 240.0];
+        assert_eq!(whiteness(Some(pal)), 1.0);
+    }
+
+    fn mesh() -> Mesh {
+        match scalloped(Rect::from_min_size(pos2(10.0, 10.0), vec2(500.0, 62.0)), 1.0, 0.0) {
+            egui::Shape::Mesh(m) => (*m).clone(),
+            _ => panic!("expected a mesh"),
+        }
+    }
+
+    /// Trójkąt odwrócony względem pozostałych leży na innym: przezroczystość się sumuje i widać prążki.
+    #[test]
+    fn lines_vanish_before_they_are_cut() {
+        let list = Rect::from_min_max(pos2(0.0, 100.0), pos2(400.0, 700.0));
+        assert_eq!(edge_fade(list, 660.0, 720.0), 0.0);
+        assert_eq!(edge_fade(list, 90.0, 150.0), 0.0);
+        assert_eq!(edge_fade(list, 640.0, 700.0), 0.0);
+        assert_eq!(edge_fade(list, 300.0, 400.0), 1.0);
+    }
+
+    #[test]
+    fn frame_has_no_overlapping_triangles() {
+        let m = mesh();
+        let flipped = m.indices.chunks(3).filter(|t| {
+            let [a, b, c] = [0, 1, 2].map(|k| m.vertices[t[k] as usize].pos);
+            (b - a).x * (c - a).y - (b - a).y * (c - a).x < -0.01
+        });
+        assert_eq!(flipped.count(), 0);
+    }
 }

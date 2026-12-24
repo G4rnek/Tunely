@@ -39,9 +39,13 @@ fn level(percent: u8) -> u16 {
 }
 
 impl Running {
-    /// Natychmiast zmienia głośność i przekazuje ją do Spotify Connect.
+    /// Natychmiast zmienia głośność na tym komputerze.
     pub fn set_volume(&self, percent: u8) {
         self.mixer.set_volume(level(percent));
+    }
+
+    /// Przekazuje głośność do Spotify Connect (rzadziej: patrz polecenie „volume”).
+    pub fn publish_volume(&self, percent: u8) {
         let _ = self.spirc.set_volume(level(percent));
     }
 

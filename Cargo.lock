@@ -5514,12 +5514,13 @@ checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
 name = "tunely"
-version = "2.1.1"
+version = "2.2.0"
 dependencies = [
  "base64 0.23.1",
  "eframe",
  "egui-winit",
  "egui_extras",
+ "futures-util",
  "image",
  "keyring",
  "librespot-connect",
@@ -5540,6 +5541,7 @@ dependencies = [
  "sha2 0.11.3",
  "souvlaki",
  "tokio",
+ "tokio-tungstenite",
  "url",
  "windows 0.62.2",
  "windows-sys 0.61.2",

@@ -15,10 +15,13 @@ mod output;
 mod player;
 mod resample;
 mod session_reads;
+mod soloist;
 mod startup;
 mod storage;
 #[cfg(windows)]
 mod thumbbar;
+#[cfg(windows)]
+mod tray;
 /// Pasek miniatury istnieje tylko w Windows.
 #[cfg(not(windows))]
 mod thumbbar {

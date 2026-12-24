@@ -353,7 +353,9 @@ fn device_glyph(kind: &str) -> &'static str {
 
 fn devices(g: &mut Gui, ui: &mut egui::Ui) {
     let p = g.p;
-    let local = g.config.device_id.clone();
+    // z Soloistem „tym komputerem” jest jego urządzenie, nie wbudowany odtwarzacz
+    let soloist = g.now.devices.iter().find(|d| g.config.soloist() && d["is_local"] == true).map(|d| data::id(d).to_string());
+    let local = soloist.unwrap_or_else(|| g.config.device_id.clone());
     let mut list: Vec<Value> = if g.now.connect_known { g.now.devices.clone() } else { g.panel_data.devices.clone().unwrap_or_default() };
     // ten komputer zawsze na górze, także gdy odtwarzacz jeszcze nie działa
     list.sort_by_key(|d| d["id"] != local.as_str());

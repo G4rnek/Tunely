@@ -12,6 +12,7 @@ mod library;
 mod pages;
 mod panel;
 mod playback;
+mod reveal;
 mod settings;
 mod setup;
 pub mod theme;
@@ -152,16 +153,22 @@ pub struct Gui {
     pub os_full: bool,
     /// Komunikat po udanym (ponownym) uruchomieniu odtwarzacza.
     pub ready_toast: Option<&'static str>,
+    /// Stan Soloista (drugi silnik), zob. `Event::Soloist`.
+    pub soloist: Value,
     pub panel: Option<panel::Tab>,
     pub panel_data: panel::PanelData,
     pub full: bool,
     pub full_epoch: u64,
+    reveal: reveal::Reveal,
     /// Początek animacji wyjścia z pełnego ekranu i wejścia z powrotem do głównego widoku.
     pub full_leaving: Option<f64>,
     pub main_in: Option<f64>,
 
     pub likes: HashMap<String, bool>,
     likes_pending: HashSet<String>,
+    /// Utwory czekające na wspólne zapytanie o polubienie i najwcześniejszy czas jego wysłania.
+    likes_queue: Vec<String>,
+    likes_next: Instant,
     pub meta: HashMap<String, Value>,
     meta_pending: HashSet<String>,
     pub lyrics: HashMap<String, LyricsState>,
@@ -174,6 +181,8 @@ pub struct Gui {
     /// Płynna zmiana kolorów (motyw, okładka): paleta wyjściowa, docelowa i czas startu.
     pal_anim: Option<(Palette, Palette, f64)>,
     test: devtest::Test,
+    /// „Zakończ” (menu, ikona, aktualizacja): wtedy zamknięcie nie chowa do zasobnika.
+    quitting: bool,
 }
 
 impl Gui {
@@ -192,7 +201,10 @@ impl Gui {
             match cc.window_handle().map(|h| h.as_raw()) {
                 Ok(RawWindowHandle::Win32(h)) => {
                     theme::backdrop(h.hwnd.get() as *mut std::ffi::c_void);
+                    crate::instance::mark_window(h.hwnd.get() as *mut std::ffi::c_void);
                     crate::thumbbar::install(h.hwnd.get() as *mut std::ffi::c_void, app.bus.clone());
+                    crate::tray::install(h.hwnd.get() as *mut std::ffi::c_void, app.bus.clone());
+                    crate::tray::set_enabled(config.tray);
                     Media::new(h.hwnd.get() as *mut std::ffi::c_void, app.bus.clone())
                 }
                 _ => None,
@@ -201,6 +213,7 @@ impl Gui {
         // Linux: klawisze multimedialne i panel odtwarzania przez MPRIS (D-Bus), bez uchwytu okna
         #[cfg(not(windows))]
         let media = Media::new(std::ptr::null_mut(), app.bus.clone());
+        widgets::set_fps(config.fps);
         let images = Images::new(ctx.clone(), rt.clone(), app.http().clone());
         let mut gui = Self {
             lang: Lang::from_code(&config.lang),
@@ -239,14 +252,18 @@ impl Gui {
             panel_last: None,
             os_full: false,
             ready_toast: None,
+            soloist: Value::Null,
             panel: None,
             panel_data: Default::default(),
             full: false,
             full_epoch: 0,
+            reveal: Default::default(),
             full_leaving: None,
             main_in: None,
             likes: HashMap::new(),
             likes_pending: HashSet::new(),
+            likes_queue: Vec::new(),
+            likes_next: Instant::now(),
             meta: HashMap::new(),
             meta_pending: HashSet::new(),
             lyrics: HashMap::new(),
@@ -256,6 +273,7 @@ impl Gui {
             last_theme: Some(p),
             pal_anim: None,
             test: devtest::Test::new(),
+            quitting: false,
         };
         if std::env::args().any(|a| a == crate::startup::MINIMIZED) {
             gui.ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
@@ -444,6 +462,8 @@ impl Gui {
             g.memory.clear();
             g.known.clear();
             g.likes.clear();
+            g.likes_queue.clear();
+            g.likes_pending.clear();
             g.lib = Library::new(&g.config);
             g.past.clear();
             g.future.clear();
@@ -497,36 +517,57 @@ impl Gui {
 
     // ── polubienia ──
 
-    /// Sprawdza, które z podanych utworów są polubione (paczkami po 40).
+    /// Sprawdza, które z podanych utworów są polubione. Adresy tylko trafiają do kolejki:
+    /// przewijanie długiej listy nie może wysyłać osobnego zapytania na każdy nowy wiersz.
     pub fn check_likes(&mut self, uris: impl IntoIterator<Item = String>) {
-        let unknown: Vec<String> = uris
-            .into_iter()
-            .filter(|u| !u.is_empty() && !u.starts_with("spotify:local") && !self.likes.contains_key(u) && !self.likes_pending.contains(u))
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect();
-        for chunk in unknown.chunks(40) {
-            let chunk: Vec<String> = chunk.to_vec();
-            self.likes_pending.extend(chunk.iter().cloned());
-            let path = format!("/me/library/contains?uris={}", url_list(&chunk));
-            self.get(path, move |g, r| {
-                // po błędzie adresy zostają „w toku”: tabela pyta co klatkę, więc ponawianie
-                // zasypałoby Spotify zapytaniami (429)
-                if r.is_err() {
-                    return;
-                }
-                for u in &chunk {
-                    g.likes_pending.remove(u);
-                }
-                if let Ok(Value::Array(flags)) = r {
-                    for (u, on) in chunk.into_iter().zip(flags) {
-                        g.likes.insert(u, on == true);
-                    }
-                }
-            });
+        let was_empty = self.likes_queue.is_empty();
+        for u in uris {
+            if !u.is_empty() && !u.starts_with("spotify:local") && !self.likes.contains_key(&u) && self.likes_pending.insert(u.clone()) {
+                self.likes_queue.push(u);
+            }
+        }
+        if was_empty && !self.likes_queue.is_empty() {
+            let gather = Duration::from_millis(150);
+            self.likes_next = self.likes_next.max(Instant::now() + gather);
+            self.ctx.request_repaint_after(gather);
         }
     }
 
+    /// Wysyła zebrane adresy: najwyżej jedno zapytanie (40 utworów) na pół sekundy.
+    fn flush_likes(&mut self) {
+        if self.likes_queue.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        if now < self.likes_next {
+            self.ctx.request_repaint_after(self.likes_next - now);
+            return;
+        }
+        let gap = Duration::from_millis(500);
+        self.likes_next = now + gap;
+        let chunk: Vec<String> = self.likes_queue.drain(..self.likes_queue.len().min(40)).collect();
+        if !self.likes_queue.is_empty() {
+            self.ctx.request_repaint_after(gap);
+        }
+        let path = format!("/me/library/contains?uris={}", url_list(&chunk));
+        self.get(path, move |g, r| match r {
+            Ok(Value::Array(flags)) => {
+                for (u, on) in chunk.into_iter().zip(flags) {
+                    g.likes_pending.remove(&u);
+                    g.likes.insert(u, on == true);
+                }
+            }
+            // błędny adres: ponawianie nic nie da, zostaje „w toku”
+            Err(e) if e.starts_with("400") => {}
+            // limit zapytań albo brak sieci: spróbujemy ponownie za pół minuty
+            _ => {
+                let wait = Duration::from_secs(30);
+                g.likes_queue.extend(chunk);
+                g.likes_next = Instant::now() + wait;
+                g.ctx.request_repaint_after(wait);
+            }
+        });
+    }
     pub fn toggle_like(&mut self, uri: &str) {
         let on = !self.likes.get(uri).copied().unwrap_or(false);
         self.likes.insert(uri.to_string(), on);
@@ -600,6 +641,18 @@ impl Gui {
             "duration": data::duration(item) / 1000,
         });
         self.call("lyrics", args, move |g, r| {
+            if r.is_err() {
+                // to nie „brak tekstu”, tylko brak sieci: za pół minuty zapytamy ponownie
+                let (sink, uri) = (g.sink(), uri.clone());
+                g.rt.spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    sink.apply(move |g| {
+                        if matches!(g.lyrics.get(&uri), Some(LyricsState::Ready(None))) {
+                            g.lyrics.remove(&uri);
+                        }
+                    });
+                });
+            }
             let lyrics = r.ok().filter(|v| !v.is_null()).and_then(|v| {
                 let lines: Vec<(u64, String)> = v["lines"]
                     .as_array()?
@@ -665,7 +718,7 @@ impl Gui {
         if let Some((_, hue, sat)) = theme::PIXEL_COLORS.iter().find(|(n, _, _)| *n == self.config.palette) {
             // stały kolor motywu z Pixela
             p = Palette::from_cover(dark, *hue, *sat);
-        } else if self.config.palette == "dynamic"
+        } else if matches!(self.config.palette.as_str(), "dynamic" | "full")
             && let Some(url) = self.now.item.as_ref().and_then(|i| data::cover(i, 64))
             && let Some(c) = self.images.color(&url)
         {
@@ -692,12 +745,40 @@ impl Gui {
             }
         }
         self.ctx.data_mut(|d| d.insert_temp(shown_id, opaque));
-        let out = opaque;
+        let mut out = opaque;
+        // włączanie i wyłączanie Full Dynamic: powierzchnie i tło przechodzą płynnie, jak kolory motywów
+        let mix = self.full_mix();
+        if mix > 0.0 {
+            // powierzchnie jak ramka za śpiewaną linią: jasna mgiełka, a przy białej okładce przyciemnienie
+            let cover = self.now.item.as_ref().and_then(|i| data::cover(i, 64)).and_then(|u| self.images.color(&u));
+            let pal = cover.map(|c| c.pal.map(|c| [f32::from(c.r()), f32::from(c.g()), f32::from(c.b())]));
+            let white = self.ctx.animate_value_with_time(egui::Id::new("mark-white"), full::whiteness(pal), 0.6);
+            // ramka wokół treści: ta sama mgiełka, słabsza, bo karty leżą na niej
+            out.pane = full::box_fill(white, 0.55);
+            out.side = egui::Color32::from_black_alpha((45.0 * white) as u8);
+            out.card = full::box_fill(white, 0.7);
+            out.card2 = full::box_fill(white, 1.0);
+            out.hover = egui::Color32::from_white_alpha(18);
+            out.line = egui::Color32::from_white_alpha(30);
+            out.sc = full::box_fill(white, 1.0);
+            out.accent_soft = out.sc;
+            // na jaśniejszym tle przygaszone napisy muszą być bliżej bieli
+            out.muted = egui::Color32::from_white_alpha(200);
+            out.faint = egui::Color32::from_white_alpha(150);
+            out.on_sc = out.text;
+            out = lerp_palette(&opaque, &out, mix);
+        }
         if out != self.p {
             self.p = out;
             theme::apply(&self.ctx, &self.p);
         }
     }
+    /// Jak bardzo włączony jest Full Dynamic (0–1); po zmianie motywu przechodzi przez 0,6 s.
+    fn full_mix(&self) -> f32 {
+        let to = if self.config.palette == "full" { 1.0 } else { 0.0 };
+        widgets::ease(self.ctx.animate_value_with_time(egui::Id::new("full-mix"), to, 0.6))
+    }
+
     // ── zdarzenia ──
 
     fn pump(&mut self) {
@@ -707,11 +788,26 @@ impl Gui {
                 Event::Connect(state) => self.connect_event(state),
                 Event::PlayerStopped => self.player_stopped(),
                 Event::Media(action) => self.media_action(action),
+                Event::Soloist(status) => {
+                    let error = status["error"].as_str().unwrap_or_default().to_string();
+                    if !error.is_empty() && self.soloist["error"] != status["error"] {
+                        self.error(&error);
+                    }
+                    if error.is_empty() && status["state"] == "ready" && self.soloist["state"] == "pair" {
+                        self.toast(self.t("Soloist is ready"));
+                    }
+                    self.soloist = status;
+                }
                 Event::Update(percent) => {
                     self.update.installing = true;
                     self.update.progress = Some(percent);
                 }
-                Event::Quit => self.ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                Event::Quit => self.quit(),
+                Event::Show => {
+                    self.ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    self.ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    self.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
             }
         }
         while let Ok(apply) = self.rx.try_recv() {
@@ -729,6 +825,8 @@ impl Gui {
             self.ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.window_title = title;
         }
+        #[cfg(windows)]
+        crate::tray::update(&self.window_title, [self.t("Show Tunely"), self.t("Play / pause"), self.t("Next"), self.t("Previous"), self.t("Quit")]);
         let Some(media) = self.media.as_mut() else { return };
         let Some(item) = self.now.item.as_ref() else {
             media.clear();
@@ -837,6 +935,38 @@ impl Gui {
                 });
             });
     }
+    /// Okno bez ramki: rozciąganie za krawędzie i rogi.
+    fn resize_edges(&mut self, ui: &egui::Ui) {
+        use egui::viewport::ResizeDirection as D;
+        if self.os_full || ui.input(|i| i.viewport().maximized.unwrap_or(false)) {
+            return;
+        }
+        let r = ui.ctx().content_rect();
+        let Some(pos) = ui.input(|i| i.pointer.hover_pos()) else {
+            return;
+        };
+        let m = 6.0;
+        let left = pos.x - r.left() < m;
+        let right = r.right() - pos.x < m;
+        let top = pos.y - r.top() < m;
+        let bottom = r.bottom() - pos.y < m;
+        let (dir, cursor) = match (left, right, top, bottom) {
+            (true, _, true, _) => (D::NorthWest, egui::CursorIcon::ResizeNorthWest),
+            (_, true, true, _) => (D::NorthEast, egui::CursorIcon::ResizeNorthEast),
+            (true, _, _, true) => (D::SouthWest, egui::CursorIcon::ResizeSouthWest),
+            (_, true, _, true) => (D::SouthEast, egui::CursorIcon::ResizeSouthEast),
+            (true, ..) => (D::West, egui::CursorIcon::ResizeWest),
+            (_, true, ..) => (D::East, egui::CursorIcon::ResizeEast),
+            (_, _, true, _) => (D::North, egui::CursorIcon::ResizeNorth),
+            (_, _, _, true) => (D::South, egui::CursorIcon::ResizeSouth),
+            _ => return,
+        };
+        ui.ctx().set_cursor_icon(cursor);
+        if ui.input(|i| i.pointer.primary_pressed()) {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
+        }
+    }
+
     fn draw(&mut self, ui: &mut egui::Ui) {
         // Linux: okno bez ramki nie ma zaokrąglonych rogów od systemu (w Windows 11 robi to DWM),
         // więc tło okna rysujemy sami jako zaokrąglony prostokąt na przezroczystym oknie
@@ -874,7 +1004,9 @@ impl Gui {
             }
             Screen::Main => {
                 // poza trybem z tekstem płynne tło nic nie liczy; jednorazowo zwalniamy jego teksturę
-                full::release(ui);
+                if self.full_mix() <= 0.0 {
+                    full::release(ui);
+                }
                 self.main(ui);
                 if let Some(start) = self.main_in {
                     let now = ui.input(|i| i.time);
@@ -895,6 +1027,7 @@ impl Gui {
         // przyciski okna zostają na tym samym miejscu także w pełnym ekranie z tekstem
         let ctx = ui.ctx().clone();
         self.window_buttons(&ctx);
+        self.resize_edges(ui);
     }
 
     fn main(&mut self, ui: &mut egui::Ui) {
@@ -902,6 +1035,13 @@ impl Gui {
         // Linux: tło okna (z zaokrąglonymi rogami) jest już narysowane, panele go nie zakrywają
         if cfg!(not(windows)) {
             p.bg = egui::Color32::TRANSPARENT;
+        }
+        // Full Dynamic: tło okna to kolory okładki, panele go nie zakrywają
+        let mix = self.full_mix();
+        if mix > 0.0 {
+            full::backdrop(self, ui);
+            // jednolite tło paneli gaśnie (albo wraca), odsłaniając kolory pod spodem
+            p.bg = p.bg.gamma_multiply(1.0 - mix);
         }
         egui::Panel::bottom("player")
             .exact_size(96.0)
@@ -976,18 +1116,10 @@ impl Gui {
             });
     }
 
-    /// Pasek górny (`.topbar`): leży nad stroną; tło pojawia się przy przewijaniu (0–120 px).
+    /// Pasek górny: leży nad stroną, bez tła. Jest na nim tylko cofanie, a na stronie wyszukiwania także pole.
     fn topbar(&mut self, ui: &mut egui::Ui, area: egui::Rect) {
         let p = self.p;
         let bar = egui::Rect::from_min_size(area.min, egui::vec2(area.width(), 60.0));
-        let fade = (self.page_scroll / 120.0).clamp(0.0, 1.0);
-        if fade > 0.0 {
-            // kryjący pasek w kolorze powierzchni (Material 3 „top app bar” po przewinięciu: o ton jaśniejszy)
-            let base = self.last_theme.unwrap_or(p);
-            let fill = widgets::lerp_color(base.pane, base.card2, 0.35);
-            let r = theme::radius::XXL;
-            ui.painter().rect_filled(bar, CornerRadius { nw: r, ne: r, sw: 0, se: 0 }, fill.gamma_multiply(fade));
-        }
         // pasek przeciąga okno i zasłania stronę pod sobą (klik nie trafia w to, co pod nim)
         let drag = ui.interact(bar, egui::Id::unique("topbar-drag"), egui::Sense::click_and_drag());
         self.drag_window(&drag);
@@ -1000,45 +1132,19 @@ impl Gui {
         if widgets::round_button(&mut ui, &p, icon::LEFT, &back, !self.past.is_empty()).clicked() {
             self.back();
         }
-        let forward = self.t("Forward").to_string();
-        if widgets::round_button(&mut ui, &p, icon::RIGHT, &forward, !self.future.is_empty()).clicked() {
-            self.forward();
+        if self.page != Page::Search {
+            return;
         }
-        // urządzenie (`.devpill`) i przyciski po prawej zabierają miejsce polu szukania
-        let device = self.now.device.as_ref().map(|d| self.lang.f("Playing on {0}", &[&data::name(d)]));
-        let pill_w = device.as_ref().map_or(0.0, |text| {
-            let w = ui.painter().layout_no_wrap(text.clone(), egui::FontId::new(12.5, theme::bold()), p.text).size().x;
-            (24.0 + 18.0 + 7.0 + w).min(230.0) + 10.0
-        });
-        let width = (ui.available_width() - 2.0 * 44.0 - pill_w).clamp(120.0, 440.0);
+        let width = ui.available_width().clamp(120.0, 440.0);
         let before = self.search.clone();
         let hint = self.t("What do you want to play?").to_string();
         let response = widgets::searchbox(&mut ui, &p, &mut self.search, &hint, egui::vec2(width, 38.0), 20, true, "search-main");
-        if response.gained_focus() && self.page != Page::Search {
-            self.go(Page::Search);
-        }
         if self.search != before {
-            if self.page != Page::Search {
-                self.go(Page::Search);
-            }
             pages::search_changed(self);
         }
         if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
             pages::remember_search(self);
         }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            self.avatar(ui);
-            let on = self.page == Page::Settings;
-            let tip = self.t("Settings").to_string();
-            if widgets::tb_button(ui, &p, icon::SETTINGS, on, &tip).clicked() {
-                if on { self.back() } else { self.go(Page::Settings) }
-            }
-            if let Some(text) = device
-                && widgets::dev_pill(ui, &p, &text).clicked()
-            {
-                self.toggle_panel(panel::Tab::Devices);
-            }
-        });
     }
 
     /// Przeciąganie okna za pasek (jak `-webkit-app-region: drag`); dwuklik maksymalizuje.
@@ -1051,37 +1157,12 @@ impl Gui {
         }
     }
 
-    /// `.avatar`: okrągłe zdjęcie 34 px (albo pierwsza litera nazwy) z menu konta.
-    fn avatar(&mut self, ui: &mut egui::Ui) {
-        let p = self.p;
-        let url = self.me.as_ref().and_then(|m| data::image_url(&m["images"], 64));
-        let (rect, response) = ui.allocate_exact_size(egui::vec2(34.0, 34.0), egui::Sense::click());
-        let press = ui.ctx().animate_bool_with_time(response.id.with("press"), response.is_pointer_button_down_on(), 0.12);
-        let rect = egui::Rect::from_center_size(rect.center(), rect.size() * (1.0 - 0.08 * press));
-        let shown = url.as_deref().and_then(|u| self.images.get(u, 96));
-        if let Some(texture) = shown {
-            egui::Image::from_texture(egui::load::SizedTexture::new(texture.id(), rect.size())).corner_radius(17).paint_at(ui, rect);
-        } else {
-            ui.painter().circle_filled(rect.center(), 17.0, p.card2);
-            let name = self.me.as_ref().map(|m| data::str_of(m, "display_name").to_string()).unwrap_or_default();
-            let letter: String = name.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
-            ui.painter().text(rect.center(), Align2::CENTER_CENTER, letter, egui::FontId::new(13.0, theme::bold()), p.text);
-        }
-        widgets::hand(&response);
-        let response = response.on_hover_text(self.t("Account"));
-        egui::Popup::menu(&response).show(|ui| { theme::menu_look(ui);
-            ui.set_min_width(180.0);
-            if ui.button(self.t("Settings")).clicked() {
-                self.go(Page::Settings);
-            }
-            if ui.button(self.t("Sign out")).clicked() {
-                self.dialog = Some(Dialog::SignOut);
-            }
-            if ui.button(self.t("Quit")).clicked() {
-                self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            }
-        });
+    /// Naprawdę kończy aplikację (samo zamknięcie okna chowa ją do zasobnika).
+    fn quit(&mut self) {
+        self.quitting = true;
+        self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
+
     pub fn set_theme(&mut self, theme: &str) {
         self.save("theme", json!(theme));
         self.last_theme = None;
@@ -1263,16 +1344,23 @@ impl Gui {
         }
     }
 
+    /// Wejście do widoku z tekstem i wyjście z niego, z animacją kształtu.
     pub fn set_full(&mut self, on: bool) {
-        if self.full == on {
+        if self.full == on || self.reveal.busy() {
             return;
         }
+        let ctx = self.ctx.clone();
+        self.reveal.start(&ctx, on);
+    }
+
+    fn switch_full(&mut self, on: bool, revealed: bool) {
         self.full = on;
         if on {
             self.full_epoch += 1;
             self.full_leaving = None;
         } else {
-            self.full_leaving = Some(self.ctx.input(|i| i.time));
+            // z kształtem widok zmienia się od razu; bez zrzutu zostaje dawne wygaszanie
+            self.full_leaving = (!revealed).then(|| self.ctx.input(|i| i.time));
             self.set_os_full(false);
         }
         if on && let Some(item) = self.now.item.clone() {
@@ -1306,8 +1394,11 @@ fn apply_setting(c: &mut Config, key: &str, value: &Value) {
         "adaptive" => c.adaptive = flag(true),
         "outputDevice" => c.output_device = value.as_str().unwrap_or_default().into(),
         "grid" => c.grid = flag(false),
-        "palette" => c.palette = value.as_str().unwrap_or("dynamic").into(),
+        "palette" => c.palette = crate::config::palette_name(value.as_str().unwrap_or("dynamic")).into(),
         "grain" => c.grain = value.as_f64().unwrap_or(0.1).clamp(0.0, 1.0) as f32,
+        "blur" => c.blur = value.as_f64().unwrap_or(0.0).clamp(0.0, 1.0) as f32,
+        "fps" => c.fps = value.as_u64().unwrap_or(60) as u16,
+        "tray" => c.tray = flag(true),
         _ => {}
     }
 }
@@ -1326,13 +1417,17 @@ pub fn query(pairs: &[(&str, &str)]) -> String {
 }
 
 fn storage_cleanup() {
-    std::thread::spawn(crate::storage::remove_old_webview);
+    std::thread::spawn(|| {
+        crate::storage::remove_old_webview();
+        crate::storage::trim_art();
+    });
 }
 
 impl eframe::App for Gui {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.pump();
         playback::tick(self);
+        self.flush_likes();
         self.sync_media();
         self.refresh_palette();
         if self.update.checked.is_some_and(|t| t.elapsed() > Duration::from_secs(6 * 3600)) {
@@ -1340,6 +1435,10 @@ impl eframe::App for Gui {
         }
         // zamknięcie okna: najpierw je chowamy, a odtwarzacz zatrzymuje się już bez widocznego okna
         if ctx.input(|i| i.viewport().close_requested()) {
+            // ekran logowania zamyka się zwyczajnie: nie ma czego grać w tle
+            if cfg!(windows) && self.config.tray && !self.quitting && matches!(self.screen, Screen::Main) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
         self.shortcuts(ctx);
@@ -1347,7 +1446,12 @@ impl eframe::App for Gui {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        if let Some((on, revealed)) = self.reveal.poll(&ctx) {
+            self.switch_full(on, revealed);
+        }
         self.draw(ui);
+        self.reveal.paint(&ctx);
         grain(ui.ctx(), self.config.grain);
     }
 
@@ -1361,6 +1465,8 @@ impl eframe::App for Gui {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        #[cfg(windows)]
+        crate::tray::set_enabled(false);
         self.app.flush();
         let app = self.app.clone();
         let _ = self.rt.block_on(async move {

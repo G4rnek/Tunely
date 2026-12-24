@@ -41,6 +41,8 @@ pub struct Now {
     pub refused_until: Option<Instant>,
     volume_sent: Option<Instant>,
     volume_dirty: bool,
+    /// Numer bieżącej serii ponownych połączeń; nowe zerwanie unieważnia starą.
+    reconnect_gen: u64,
     /// Po przewinięciu przez użytkownika stare pozycje z odtwarzacza/serwera są ignorowane.
     seek_guard: Option<(u64, Instant)>,
     /// Kiedy ostatnio coś grało na tym komputerze: po zerwaniu połączenia wznawiamy od razu.
@@ -74,6 +76,7 @@ impl Default for Now {
             refused_until: None,
             volume_sent: None,
             volume_dirty: false,
+            reconnect_gen: 0,
             seek_guard: None,
             live_at: None,
         }
@@ -95,7 +98,10 @@ impl Now {
         if let Some((target, at)) = self.seek_guard {
             let waited = at.elapsed();
             let expected = target + if self.playing { waited.as_millis() as u64 } else { 0 };
-            if waited < std::time::Duration::from_millis(2500) && ms.abs_diff(expected) > 3000 {
+            // powtarzany utwór po przewinięciu pod sam koniec zaczyna od zera: to nie jest stara pozycja
+            let length = self.item.as_ref().map_or(0, data::duration);
+            let wrapped = self.repeat == "track" && length > 0 && ms < 3000 && expected + 3000 >= length;
+            if !wrapped && waited < Duration::from_millis(2500) && ms.abs_diff(expected) > 3000 {
                 return;
             }
             self.seek_guard = None;
@@ -108,6 +114,13 @@ impl Now {
 
     pub fn uri(&self) -> &str {
         self.uri.as_deref().unwrap_or_default()
+    }
+
+    /// Inny utwór: ochrona po przewinięciu dotyczyła poprzedniego i odrzuciłaby pozycję 0 nowego.
+    fn new_track(&mut self, uri: &str) {
+        if !uri.is_empty() && self.uri.as_deref() != Some(uri) {
+            self.seek_guard = None;
+        }
     }
 
     fn expect(&mut self, uri: Option<&str>) {
@@ -206,13 +219,26 @@ impl Gui {
             }
             return;
         };
+        // tuż po naszej zmianie głośności telefonu serwer potrafi przysłać jeszcze starą wartość
+        let kept_volume = self
+            .now
+            .device
+            .as_ref()
+            .filter(|_| !self.here() && self.now.volume_sent.is_some_and(|t| t.elapsed() < Duration::from_secs(2)))
+            .map(|d| (d["id"].clone(), d["volume_percent"].clone()));
         self.now.device = s["device"].as_object().map(|d| Value::Object(d.clone()));
+        if let (Some((id, volume)), Some(d)) = (kept_volume, self.now.device.as_mut())
+            && d["id"] == id
+        {
+            d["volume_percent"] = volume;
+        }
         if let Some((want, at)) = &self.now.expect {
             if *want != track && at.elapsed() < Duration::from_secs(4) {
                 return;
             }
             self.now.expect = None;
         }
+        self.now.new_track(&track);
         self.now.context = s["context"].as_str().map(str::to_string);
         self.now.shuffle = s["shuffle"] == true;
         self.now.repeat = s["repeat"].as_str().unwrap_or("off").to_string();
@@ -243,8 +269,15 @@ impl Gui {
         if !self.here() {
             return;
         }
+        // Soloist wczytuje muzykę przez serwer Spotify, więc przez chwilę melduje jeszcze poprzedni utwór
+        if self.config.soloist() && self.now.expect.as_ref().is_some_and(|(want, at)| *want != uri && at.elapsed() < Duration::from_secs(4)) {
+            return;
+        }
         if self.now.device.is_none() {
             self.now.device = Some(json!({ "id": self.config.device_id, "name": self.config.device_name, "is_local": true }));
+        }
+        if state != "position" {
+            self.now.new_track(&uri);
         }
         match state {
             "loading" => {
@@ -324,6 +357,7 @@ impl Gui {
             }
             self.now.expect = None;
         }
+        self.now.new_track(&uri);
         self.meta.insert(uri.clone(), slim(&p["item"]));
         let mut device = p["device"].clone();
         device["is_local"] = json!(device["id"] == self.config.device_id.as_str());
@@ -445,18 +479,67 @@ impl Gui {
 
     pub fn player_stopped(&mut self) {
         self.player_running = false;
+        if self.config.soloist() {
+            // zerwało się tylko połączenie do czytania biblioteki; Soloist gra dalej
+            self.now.reconnect_gen += 1;
+            self.reconnect(self.now.reconnect_gen, 0, false, SystemTime::now());
+            return;
+        }
         // Spotify co jakiś czas zamyka połączenie z serwerem; łączymy się od razu i po cichu
         // wznawiamy od tego samego miejsca (komunikat tylko, gdyby ponowne połączenie się nie udało)
         if self.now.playing || self.now.loading {
             self.now.live_at = Some(Instant::now());
         }
+        let live = self.now.live_at.is_some_and(|t| t.elapsed() < Duration::from_secs(20));
+        let resume = live && self.now.item.is_some() && self.here();
         let at = self.now.position();
         self.now.playing = false;
+        self.now.loading = false;
         self.now.set_position(at);
+        self.now.reconnect_gen += 1;
+        self.reconnect(self.now.reconnect_gen, 0, resume, SystemTime::now());
+    }
+
+    /// Ponawia połączenie coraz rzadziej, aż się uda (np. Wi-Fi wraca dopiero po kilkunastu sekundach).
+    fn reconnect(&mut self, series: u64, attempt: usize, resume: bool, lost: SystemTime) {
+        const WAIT_MS: [u64; 6] = [800, 3_000, 8_000, 20_000, 40_000, 60_000];
+        let wait = Duration::from_millis(WAIT_MS[attempt.min(WAIT_MS.len() - 1)]);
         let sink = self.sink();
         self.rt.spawn(async move {
-            tokio::time::sleep(Duration::from_millis(800)).await;
-            sink.apply(|g| g.start_player(true, true));
+            tokio::time::sleep(wait).await;
+            sink.apply(move |g| {
+                if series != g.now.reconnect_gen || g.me.is_none() || !g.player_set_up || g.player_running {
+                    return;
+                }
+                if g.starting_player {
+                    g.reconnect(series, attempt, resume, lost);
+                    return;
+                }
+                g.starting_player = true;
+                g.call("playerStart", Value::Null, move |g, r| {
+                    g.starting_player = false;
+                    match r {
+                        Ok(_) => {
+                            g.player_running = true;
+                            // po długiej przerwie (np. uśpienie) muzyka nie może nagle sama ruszyć
+                            let recent = lost.elapsed().is_ok_and(|t| t < Duration::from_secs(120));
+                            if resume && recent && !g.now.playing && !g.now.loading && g.here() {
+                                g.resume();
+                            }
+                            if g.panel == Some(panel::Tab::Devices) {
+                                panel::opened(g, panel::Tab::Devices);
+                            }
+                        }
+                        Err(e) => {
+                            if attempt == 3 {
+                                let text = g.lang.f("Could not start the player: {0}", &[&g.lang.error(&e)]);
+                                g.push_toast(text, true);
+                            }
+                            g.reconnect(series, attempt + 1, resume, lost);
+                        }
+                    }
+                });
+            });
         });
     }
 
@@ -471,6 +554,8 @@ impl Gui {
         // a my tylko raz na serię informujemy, że utwór został pominięty.
         if self.now.refusals.len() == 1 {
             self.error(self.t("This song cannot be played here."));
+        } else if self.now.refusals.len() == 3 {
+            self.error(self.t("Spotify refuses to play here. Try the Soloist engine in Settings."));
         }
     }
 
@@ -538,6 +623,7 @@ impl Gui {
             self.now.uri = Some(uri.clone());
             self.now.item = Some(item.clone());
             self.now.restored = false;
+            self.now.seek_guard = None;
             self.now.set_position(req.position);
             self.now.start_loading();
             self.now.expect(Some(&uri));
@@ -548,14 +634,7 @@ impl Gui {
             let key = super::pages::liked_key(self);
             if let Some((_, rows)) = self.memory.get(&key) {
                 let mut uris: Vec<String> = rows.iter().filter(|r| data::playable(r)).map(|r| data::uri(r).to_string()).collect();
-                let at = req.offset.as_ref().and_then(|o| uris.iter().position(|u| u == o)).unwrap_or(0);
-                uris = uris.split_off(at);
-                if self.now.shuffle && uris.len() > 1 {
-                    let first = uris.remove(0);
-                    shuffle(&mut uris);
-                    uris.insert(0, first);
-                }
-                uris.truncate(200);
+                uris = queue_from(uris, req.offset.as_deref(), self.now.shuffle);
                 req.uris = uris;
                 req.context = None;
                 req.offset = None;
@@ -619,7 +698,7 @@ impl Gui {
         });
         self.call("local", args, move |g, r| {
             if r.is_err() {
-                if retry && g.player_set_up {
+                if retry && g.player_set_up && !g.config.soloist() {
                     // odtwarzacz właśnie się restartuje: próbujemy ponownie po starcie
                     g.player_running = false;
                     g.start_player(true, false);
@@ -746,6 +825,7 @@ impl Gui {
             return;
         }
         if self.is_local() && self.player_running {
+            self.now.seek_guard = None;
             let restart = !next && self.now.position() > 3000;
             if restart {
                 self.now.set_position(0);
@@ -819,10 +899,19 @@ impl Gui {
         }
     }
 
+    /// Głośność urządzenia, które gra: gdy to telefon lub głośnik, to jego, nie tego komputera.
+    pub fn volume(&self) -> u8 {
+        let remote = self.now.device.as_ref().filter(|_| !self.here()).and_then(|d| d["volume_percent"].as_u64());
+        remote.map_or(self.config.volume, |v| v.min(100) as u8)
+    }
+
     pub fn set_volume(&mut self, percent: u8) {
-        self.config.volume = percent.min(100);
+        let percent = percent.min(100);
+        if self.here() {
+            self.config.volume = percent;
+        }
         if let Some(d) = self.now.device.as_mut() {
-            d["volume_percent"] = json!(self.config.volume);
+            d["volume_percent"] = json!(percent);
         }
         self.now.volume_dirty = true;
         self.push_volume();
@@ -840,9 +929,10 @@ impl Gui {
         }
         self.now.volume_dirty = false;
         self.now.volume_sent = Some(Instant::now());
-        let v = self.config.volume;
-        self.fire("volume", json!(v), false);
-        if !local && let Some(d) = self.now.device.as_ref() {
+        let v = self.volume();
+        if local {
+            self.fire("volume", json!(v), false);
+        } else if let Some(d) = self.now.device.as_ref() {
             let path = format!("/me/player/volume?volume_percent={v}&device_id={}", data::id(d));
             self.api("PUT", path, None, |g, r| {
                 if let Err(e) = r {
@@ -898,6 +988,28 @@ impl Gui {
             _ => {}
         }
     }
+}
+
+/// Najdłuższa kolejka układana z „Polubionych”.
+const QUEUE_LIMIT: usize = 1000;
+
+/// Kolejka z listy utworów: od klikniętego (bez losowania) albo cała przetasowana,
+/// z klikniętym utworem na początku.
+fn queue_from(mut uris: Vec<String>, start: Option<&str>, random: bool) -> Vec<String> {
+    let at = start.and_then(|s| uris.iter().position(|u| u == s));
+    if random {
+        match at {
+            Some(at) => {
+                uris.swap(0, at);
+                shuffle(&mut uris[1..]);
+            }
+            None => shuffle(&mut uris),
+        }
+    } else if let Some(at) = at {
+        uris.drain(..at);
+    }
+    uris.truncate(QUEUE_LIMIT);
+    uris
 }
 
 fn shuffle(list: &mut [String]) {
@@ -998,7 +1110,7 @@ fn bar_inner(g: &mut Gui, ui: &mut egui::Ui) {
             g.set_os_full(!g.os_full);
         }
     }    r.add_space(6.0);
-    let volume = g.config.volume;
+    let volume = g.volume();
     let (changed, _) = widgets::bar(&mut r, &p, f32::from(volume) / 100.0, 104.0);
     if let Some(v) = changed {
         g.set_volume((v * 100.0).round() as u8);
@@ -1011,7 +1123,7 @@ fn bar_inner(g: &mut Gui, ui: &mut egui::Ui) {
             .sum()
     });
     if r.rect_contains_pointer(r.min_rect()) && scroll != 0.0 {
-        let v = (i32::from(g.config.volume) + if scroll > 0.0 { 4 } else { -4 }).clamp(0, 100);
+        let v = (i32::from(g.volume()) + if scroll > 0.0 { 4 } else { -4 }).clamp(0, 100);
         g.set_volume(v as u8);
     }
     let mute_glyph = if volume == 0 { icon::MUTE } else { icon::VOLUME };
@@ -1164,5 +1276,51 @@ fn controls(g: &mut Gui, ui: &mut egui::Ui, area: Rect) {
             g.seek((v * length as f32) as u64);
         }
         ui.ctx().data_mut(|d| d.remove::<f32>(drag_id));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn now_at_end(repeat: &str) -> Now {
+        let mut now = Now { uri: Some("spotify:track:a".into()), playing: true, repeat: repeat.into(), ..Now::default() };
+        now.item = Some(json!({ "duration_ms": 202_000 }));
+        now.set_position(200_000);
+        now.seek_guard = Some((200_000, Instant::now()));
+        now
+    }
+
+    #[test]
+    fn next_song_starts_at_zero_after_seeking_near_the_end() {
+        let mut now = now_at_end("off");
+        now.new_track("spotify:track:b");
+        now.set_position(0);
+        assert!(now.position() < 5_000, "{}", now.position());
+    }
+
+    #[test]
+    fn repeated_song_starts_at_zero_after_seeking_near_the_end() {
+        let mut now = now_at_end("track");
+        now.set_position(0);
+        assert!(now.position() < 5_000, "{}", now.position());
+    }
+
+    #[test]
+    fn stale_position_after_seeking_is_still_ignored() {
+        let mut now = now_at_end("off");
+        now.new_track("spotify:track:a");
+        now.set_position(10_000);
+        assert!(now.position() >= 200_000);
+    }
+
+    #[test]
+    fn shuffle_can_start_with_any_song() {
+        let songs: Vec<String> = (0..50).map(|i| i.to_string()).collect();
+        let firsts: std::collections::HashSet<String> = (0..40).map(|_| queue_from(songs.clone(), None, true)[0].clone()).collect();
+        assert!(firsts.len() > 1);
+        let picked = queue_from(songs.clone(), Some("30"), true);
+        assert_eq!((picked[0].as_str(), picked.len()), ("30", 50));
+        assert_eq!(queue_from(songs, Some("48"), false), vec!["48".to_string(), "49".to_string()]);
     }
 }

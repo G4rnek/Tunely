@@ -36,6 +36,36 @@ pub fn clear_art() -> Result<(), String> {
     remove_dir(&art_dir())
 }
 
+/// Najwyżej tyle zajmują okładki na dysku.
+const ART_LIMIT: u64 = 256 << 20;
+
+/// Usuwa najdawniej pobrane okładki ponad limit (przy starcie aplikacji).
+pub fn trim_art() {
+    trim_dir(&art_dir(), ART_LIMIT);
+}
+
+fn trim_dir(dir: &Path, limit: u64) {
+    let mut files: Vec<_> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let meta = e.metadata().ok().filter(|m| m.is_file())?;
+            Some((meta.modified().ok()?, meta.len(), e.path()))
+        })
+        .collect();
+    let mut total: u64 = files.iter().map(|f| f.1).sum();
+    files.sort();
+    for (_, size, path) in files {
+        if total <= limit {
+            break;
+        }
+        if std::fs::remove_file(path).is_ok() {
+            total -= size;
+        }
+    }
+}
+
 /// Pamięć podręczna dźwięku. Czyszczona tylko przy zatrzymanym odtwarzaczu.
 pub fn clear_audio() -> Result<(), String> {
     remove_dir(&audio_dir())
@@ -217,6 +247,20 @@ pub fn sizes() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oldest_files_go_first_when_over_the_limit() {
+        let dir = std::env::temp_dir().join(format!("tunely-trim-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["old", "new"] {
+            std::fs::write(dir.join(name), [0u8; 10]).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        trim_dir(&dir, 15);
+        assert!(!dir.join("old").exists());
+        assert!(dir.join("new").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn cache_key_cannot_leave_the_folder() {

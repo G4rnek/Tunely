@@ -30,6 +30,16 @@ pub struct Config {
     pub palette: String,
     /// suwak ziarna 0–1 (w praktyce 25–100 % siły)
     pub grain: f32,
+    /// klatki na sekundę animacji grających razem z muzyką: 30, 60 albo 120
+    pub fps: u16,
+    /// rozmycie płynnego tła 0–1 (więcej = mniejsza rozdzielczość i mniej pracy karty)
+    pub blur: f32,
+    /// zamknięcie okna chowa je do ikony obok zegara
+    pub tray: bool,
+    /// co gra dźwięk na tym komputerze: `builtin` (librespot) albo `soloist` (program Spotify)
+    pub engine: String,
+    /// klucz Soloista jest zapisany (sam klucz trzyma Soloist)
+    pub soloist_key: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -66,6 +76,11 @@ impl Default for Config {
             output_device: String::new(),
             palette: "dynamic".into(),
             grain: 0.1,
+            fps: 60,
+            blur: 0.0,
+            tray: true,
+            engine: "builtin".into(),
+            soloist_key: false,
         }
     }
 }
@@ -104,6 +119,11 @@ fn path() -> PathBuf {
     dir("APPDATA").join("config.json")
 }
 
+/// Zapisana nazwa motywu; dawnego koloru domyślnego („neutral”) nie ma już w ustawieniach, więc to szary.
+pub fn palette_name(saved: &str) -> &str {
+    if saved == "neutral" { "gray" } else { saved }
+}
+
 impl Config {
     pub fn equalizer(&self) -> crate::eq::Settings {
         crate::eq::Settings {
@@ -111,6 +131,10 @@ impl Config {
             preamp: self.eq_preamp,
             bands: self.eq_bands.clone(),
         }
+    }
+
+    pub fn soloist(&self) -> bool {
+        self.engine == "soloist"
     }
 
     pub fn load() -> Self {
@@ -131,9 +155,14 @@ impl Config {
                 }
             },
         };
+        c.palette = palette_name(&c.palette).to_string();
         c.eq_bands.resize(10, 0.0);
         c.volume = c.volume.min(100);
         c.grain = c.grain.clamp(0.0, 1.0);
+        c.blur = c.blur.clamp(0.0, 1.0);
+        if !matches!(c.fps, 30 | 60 | 120) {
+            c.fps = 60;
+        }
         if c.device_id.len() != 40 {
             let bytes: [u8; 20] = rand::random();
             c.device_id = bytes.iter().map(|b| format!("{b:02x}")).collect();

@@ -92,7 +92,12 @@ impl Palette {
         let nv = 0.06 + 0.24 * k; // tła lekko kolorowe (neutral variant)
         let pr = 0.18 + 0.72 * k; // akcent (primary)
         let se = 0.10 + 0.30 * k; // secondary container
-        let t = |s: f32, l: f32| hsl(hue, s, l);
+        let gray = sat == 0.0;
+        let t = |s: f32, l: f32| match (gray, dark && l < 0.5) {
+            (false, _) => hsl(hue, s, l),
+            (true, false) => hsl(hue, 0.0, l),
+            (true, true) => hsl(hue, 0.0, l + 0.08),
+        };
         if dark {
             let accent = t(pr, 0.80);
             Self {
@@ -185,16 +190,18 @@ pub fn apply(ctx: &egui::Context, p: &Palette) {
     v.window_stroke = Stroke::NONE;
     v.window_corner_radius = CornerRadius::same(radius::XXL);
     v.menu_corner_radius = CornerRadius::same(radius::LARGE);
-    v.window_fill = p.card2.to_opaque();
+    // półprzezroczyste powierzchnie (Full Dynamic) w menu i oknach zastępuje kryjąca
+    v.window_fill = if p.card2.a() < 255 { Palette::DARK.card2 } else { p.card2 };
     v.popup_shadow = egui::Shadow { offset: [0, 8], blur: 28, spread: 0, color: Color32::from_black_alpha(if p.dark { 120 } else { 45 }) };
     v.window_shadow = egui::Shadow { offset: [0, 12], blur: 40, spread: 0, color: Color32::from_black_alpha(if p.dark { 130 } else { 50 }) };
     v.text_cursor.stroke = Stroke::new(2.0, p.accent);
+    let solid = if p.sc.a() < 255 { Palette::DARK.sc } else { p.sc };
     for (w, fill) in [
         (&mut v.widgets.noninteractive, p.bg),
         (&mut v.widgets.inactive, p.card),
-        (&mut v.widgets.hovered, p.sc.to_opaque()),
-        (&mut v.widgets.active, p.sc.to_opaque()),
-        (&mut v.widgets.open, p.sc.to_opaque()),
+        (&mut v.widgets.hovered, solid),
+        (&mut v.widgets.active, solid),
+        (&mut v.widgets.open, solid),
     ] {
         w.bg_fill = fill;
         w.weak_bg_fill = fill;
@@ -521,7 +528,9 @@ fn paint_raw(painter: &egui::Painter, center: egui::Pos2, size: f32, name: &str,
 }
 /// Kolory motywu z Pixela („Basic colors” w Tapeta i styl): nazwa, odcień (0–360), nasycenie.
 /// Kolejność = kolejność w ustawieniach; `dynamic` (kolor z okładki) jest poza listą.
-pub const PIXEL_COLORS: [(&str, f32, f32); 9] = [
+/// Nasycenie 0 oznacza czystą szarość (w ciemnym motywie z jaśniejszymi tłami, żeby była widoczna).
+pub const PIXEL_COLORS: [(&str, f32, f32); 10] = [
+    ("gray", 0.0, 0.0),
     ("blue", 218.0, 0.62),
     ("sky", 197.0, 0.62),
     ("teal", 175.0, 0.55),
