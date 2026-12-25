@@ -115,7 +115,7 @@ fn cache_file(key: &str) -> Result<PathBuf, String> {
     Ok(tracks_dir().join(format!("{key}.json")))
 }
 
-fn write(path: &Path, value: &Value) -> Result<(), String> {
+pub fn write(path: &Path, value: &Value) -> Result<(), String> {
     let run = || -> std::io::Result<()> {
         std::fs::create_dir_all(path.parent().unwrap())?;
         let tmp = path.with_extension("tmp");

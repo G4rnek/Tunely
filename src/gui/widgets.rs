@@ -46,12 +46,6 @@ pub fn glow_text(painter: &egui::Painter, pos: egui::Pos2, galley: &std::sync::A
     }
 }
 
-/// Okrągły przycisk odtwarzania w kolorze akcentu.
-pub fn play_button(ui: &mut Ui, p: &Palette, playing: bool, size: f32, tip: &str) -> Response {
-    let fill = (p.accent, p.accent_h, p.on_accent);
-    round_play(ui, playing, false, false, size, tip, fill, (p.text, p.bg))
-}
-
 /// Jak `play_button`, ale w trakcie ładowania kształt wraca do koła, żeby okrągły wskaźnik pasował.
 pub fn play_button_busy(ui: &mut Ui, p: &Palette, playing: bool, busy: bool, size: f32, tip: &str) -> Response {
     // pasek odtwarzacza: po zatrzymaniu biała, miękko pofalowana plama z czarnym znakiem „play”
@@ -176,42 +170,6 @@ pub fn round_button(ui: &mut Ui, p: &Palette, glyph: &str, tip: &str, enabled: b
     }
 }
 
-/// `.tb`: kwadratowy przycisk 34 px z ikoną (ustawienia); `on` = akcent.
-pub fn tb_button(ui: &mut Ui, p: &Palette, glyph: &str, on: bool, tip: &str) -> Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
-    let t = hover_t(ui, response.id, response.hovered());
-    let press = press_k(ui, response.id, response.is_pointer_button_down_on());
-    let lit = ui.ctx().animate_bool_with_time(response.id.with("on"), on, 0.25);
-    if t > 0.0 || press > 0.01 || lit > 0.0 {
-        let shape = morph_radius(rect, 10.0, press);
-        ui.painter().rect_filled(rect, shape, p.sc.gamma_multiply(lit));
-        ui.painter().rect_filled(rect, shape, p.text.gamma_multiply(0.09 * t.max(press.min(1.0))));
-    }
-    let color = lerp_color(lerp_color(p.muted, p.text, t), p.on_sc, lit);
-    paint(ui.painter(), rect.center(), 18.0, glyph, color);
-    hand(&response);
-    response.on_hover_text(tip)
-}
-
-/// `.devpill`: „Odtwarzanie na …” w kolorze akcentu.
-pub fn dev_pill(ui: &mut Ui, p: &Palette, text: &str) -> Response {
-    let font = FontId::new(12.5, bold());
-    let max_text = 230.0 - 24.0 - 18.0 - 7.0;
-    let galley = elided(ui, text, font, p.accent, max_text);
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(24.0 + 18.0 + 7.0 + galley.size().x, 30.0), Sense::click());
-    let lift = if response.hovered() { 1.15 } else { 1.0 };
-    let color = Color32::from_rgb(
-        (p.accent.r() as f32 * lift).min(255.0) as u8,
-        (p.accent.g() as f32 * lift).min(255.0) as u8,
-        (p.accent.b() as f32 * lift).min(255.0) as u8,
-    );
-    ui.painter().rect_filled(rect, CornerRadius::same(15), p.accent_soft);
-    paint(ui.painter(), rect.left_center() + egui::vec2(12.0 + 9.0, 0.0), 18.0, icon::SPEAKER, color);
-    let at = egui::pos2(rect.left() + 12.0 + 18.0 + 7.0, rect.center().y - galley.size().y / 2.0);
-    ui.painter().galley_with_override_text_color(at, galley, color);
-    hand(&response);
-    response
-}
 pub fn paint_spark(ui: &Ui, p: &Palette, rect: Rect, hovered: bool) {
     // przy najechaniu obraca się o -8° i lekko rośnie (sprężyście, 0,45 s)
     let id = ui.scope_id().with(("spark", rect.min.x as i32, rect.min.y as i32));
@@ -475,7 +433,7 @@ pub fn paint_art(ui: &Ui, p: &Palette, images: &mut Images, url: Option<&str>, r
     let pixels = (rect.width() * ui.ctx().pixels_per_point()).ceil() as u32;
     let texture = url.and_then(|u| images.get(u, pixels.clamp(64, 640)));
     // dopiero co pobrana okładka wyłania się z pustego pola; ta z pamięci jest widoczna od razu
-    let shown = url.map_or(0.0, |u| ui.ctx().animate_bool_with_time(egui::Id::new(("art-fade", u)), texture.is_some(), 0.25));
+    let shown = url.map_or(0.0, |u| ui.ctx().animate_bool_with_time(egui::Id::unique(("art-fade", u)), texture.is_some(), 0.25));
     if shown < 1.0 {
         ui.painter().rect_filled(rect, CornerRadius::same(radius), p.card2);
         paint(ui.painter(), rect.center(), (rect.width() * 0.36).clamp(12.0, 64.0), glyph, p.faint.gamma_multiply(1.0 - shown));
@@ -697,26 +655,6 @@ pub fn float(t: f32) -> f32 {
     spring(t) + t * (1.0 - spring(1.0))
 }
 
-/// Ustawia stan `glide` od razu na `goal` (bez animacji), o ile ruch nie trwa z powodu zmiany celu.
-pub fn snap<const N: usize>(ui: &Ui, id: egui::Id, goal: [f32; N]) {
-    type S<const N: usize> = ([f32; N], [f32; N], f64);
-    let now = ui.input(|i| i.time);
-    let cur: Option<S<N>> = ui.ctx().data(|d| d.get_temp(id));
-    // w trakcie trwającej sprężyny (zmiana liczby kolumn) nie ruszamy stanu
-    let running = cur.is_some_and(|(_, _, t0)| now - t0 < 1.0);
-    if !running {
-        ui.ctx().data_mut(|d| d.insert_temp(id, (goal, goal, now - 10.0)));
-    }
-}
-
-/// Jak `glide`, ale gładko bez odbicia (do układu stron, który nie może się „trząść”).
-pub fn glide_smooth<const N: usize>(ui: &Ui, id: egui::Id, goal: [f32; N], secs: f32) -> [f32; N] {
-    glide_with(ui, id, goal, secs, |t| {
-        let t = t.clamp(0.0, 1.0);
-        t * t * (3.0 - 2.0 * t)
-    })
-}
-
 fn glide_with<const N: usize>(ui: &Ui, id: egui::Id, goal: [f32; N], secs: f32, curve: fn(f32) -> f32) -> [f32; N] {
     type S<const N: usize> = ([f32; N], [f32; N], f64);
     let now = ui.input(|i| i.time);
@@ -917,7 +855,8 @@ fn bar_impl(ui: &mut Ui, p: &Palette, value: f32, width: f32, wave: Option<bool>
         ui.painter().rect_filled(Rect::from_min_max(egui::pos2(right_start, track.min.y), track.max), r, track_color(p));
     }
     let h = 20.0 + 4.0 * t;
-    let handle = Rect::from_center_size(egui::pos2(x.clamp(track.left() + 2.0, track.right() - 2.0), track.center().y), egui::vec2(handle_w, h));
+    // `max`/`min`, nie `clamp`: w oknie bez szerokości (zminimalizowane) tor ma ujemną długość
+    let handle = Rect::from_center_size(egui::pos2(x.max(track.left() + 2.0).min(track.right() - 2.0), track.center().y), egui::vec2(handle_w, h));
     ui.painter().rect_filled(handle, CornerRadius::same(2), p.accent);
     hand(&response);
     (out, response.drag_stopped() || response.clicked())
@@ -946,6 +885,21 @@ pub fn vslider(ui: &mut Ui, p: &Palette, value: f32, range: f32, height: f32, en
     ui.painter().circle_filled(knob + egui::vec2(0.0, 1.0), 9.0, Color32::from_black_alpha(80));
     ui.painter().circle_filled(knob, 9.0, thumb);
     out
+}
+
+/// Okrągłe zdjęcie profilu; bez zdjęcia pierwsza litera nazwy.
+pub fn avatar(ui: &Ui, p: &Palette, images: &mut Images, url: Option<&str>, name: &str, rect: Rect) {
+    let radius = rect.width() / 2.0;
+    match url.and_then(|u| images.get(u, (rect.width() * 2.0) as u32)) {
+        Some(texture) => {
+            egui::Image::from_texture(egui::load::SizedTexture::new(texture.id(), rect.size())).corner_radius(radius as u8).paint_at(ui, rect);
+        }
+        None => {
+            ui.painter().circle_filled(rect.center(), radius, p.card2);
+            let letter: String = name.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
+            ui.painter().text(rect.center(), Align2::CENTER_CENTER, letter, FontId::new(radius * 0.8, super::theme::bold()), p.text);
+        }
+    }
 }
 
 /// Duży nagłówek szeryfowy (jak tytuły w poprzedniej wersji).
@@ -1168,7 +1122,7 @@ fn text_box(ui: &mut Ui, p: &Palette, text: &mut String, hint: &str, size: Vec2,
 
 }
 /// `.settings .row`: odstępy 14/18, tytuł (500) i opis 12,5 px po lewej, kontrolka po prawej,
-/// między wierszami cienka kreska. Szerokość kontrolki pamiętamy z poprzedniej klatki.
+/// między wierszami falka jak nad biblioteką. Szerokość kontrolki pamiętamy z poprzedniej klatki.
 pub fn setting_row(ui: &mut Ui, p: &Palette, title: &str, text: &str, control: impl FnOnce(&mut Ui)) {
     setting_row_lead(ui, p, 0.0, title, text, control);
 }
@@ -1187,7 +1141,7 @@ pub fn setting_row_lead(ui: &mut Ui, p: &Palette, lead: f32, title: &str, text: 
     let height = text_h.max(40.0).max(lead) + 28.0;
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), Sense::hover());
     if rect.top() > ui.min_rect().top() + 1.0 {
-        ui.painter().hline(rect.shrink2(egui::vec2(18.0, 0.0)).x_range(), rect.top() + 0.5, Stroke::new(1.0, p.line));
+        wavy_line(ui.painter(), rect.shrink2(egui::vec2(18.0, 0.0)).x_range(), rect.top() + 0.5, p.line2.gamma_multiply(0.6));
     }
     let text_top = rect.center().y - text_h / 2.0;
     let left = rect.left() + 18.0 + lead_w;

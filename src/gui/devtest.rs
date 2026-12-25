@@ -2,8 +2,7 @@
 //! z tego pliku (jedno na wiersz) i go usuwa. Bez tej zmiennej nic się nie dzieje.
 //!
 //! Polecenia: `page home|search|liked|settings|playlist:ID|album:ID|artist:ID`, `back`,
-//! `panel queue|recent|lyrics|devices|none`, `full on|off`, `collapse on|off`, `grid on|off`,
-//! `theme dark|light`, `size W H`, `move X Y` (kursor), `click X Y`, `wheel X Y DY`, `key NAME`,
+//! `panel queue|recent|lyrics|devices|none`, `full on|off`, `collapse on|off`, `theme dark|light`, `size W H`, `move X Y` (kursor), `click X Y`, `wheel X Y DY`, `key NAME`,
 //! `type TEXT`.
 
 use super::{Gui, Page, panel};
@@ -72,6 +71,7 @@ fn run(g: &mut Gui, ctx: &egui::Context, line: &str) {
                     "search" => Page::Search,
                     "liked" => Page::Liked,
                     "settings" => Page::Settings,
+                    "stats" => Page::Stats,
                     _ => Page::Home,
                 },
             };
@@ -95,7 +95,6 @@ fn run(g: &mut Gui, ctx: &egui::Context, line: &str) {
             let on = arg == Some("on");
             g.config.collapsed = on;
         }
-        "grid" => g.config.grid = arg == Some("on"),
         "theme" => g.set_theme(arg.unwrap_or("dark")),
         "size" => {
             let s = pos(arg, it.next());

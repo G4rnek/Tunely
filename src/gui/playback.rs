@@ -566,7 +566,7 @@ impl Gui {
             return;
         }
         // zabezpieczenie przed pętlą, gdyby i to się nie udało
-        let id = egui::Id::new("autoplay-fallback");
+        let id = egui::Id::unique("autoplay-fallback");
         let now = self.ctx.input(|i| i.time);
         let before: f64 = self.ctx.data(|d| d.get_temp(id)).unwrap_or(-100.0);
         if now - before < 20.0 {
@@ -1081,7 +1081,7 @@ fn bar_inner(g: &mut Gui, ui: &mut egui::Ui) {
     // Przejście do widoku pełnoekranowego: trzy ikony po kolei (od lewej) spadają i lekko się przekręcają,
     // potem zwija się ich miejsce, przycisk „widok” wyjeżdża w prawo i wjeżdża „×”, a za nim pełny ekran,
     // który odsuwa głośność. Wyjście odtwarza to samo od końca.
-    let k = r.ctx().animate_value_with_time(egui::Id::new("bar-full"), if g.full { 1.0 } else { 0.0 }, 1.1);
+    let k = r.ctx().animate_value_with_time(egui::Id::unique("bar-full"), if g.full { 1.0 } else { 0.0 }, 1.1);
     let ph = |start: f32, dur: f32| widgets::ease(((k - start) / dur).clamp(0.0, 1.0));
     let swap = ph(0.6, 0.25);
     let (slot, _) = r.allocate_exact_size(egui::vec2(36.0, 36.0), Sense::hover());

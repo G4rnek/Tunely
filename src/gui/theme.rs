@@ -394,6 +394,7 @@ pub mod icon {
     pub const DISC: &str = "disc";
     pub const SUN: &str = "sun";
     pub const MUSIC: &str = "music";
+    pub const CHART: &str = "chart";
 }
 
 /// Zawartość ikon w układzie 24×24 (na podstawie Lucide).
@@ -402,6 +403,7 @@ const SHAPES: &[(&str, &str)] = &[
     ("search", r#"<circle cx="11" cy="11" r="7"/><path d="m20 20-3.8-3.8"/>"#),
     ("heart", r#"<path d="M19 14c1.5-1.5 3-3.2 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.8 0-3 .5-4.5 2-1.5-1.5-2.7-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4 3 5.5l7 7z"/>"#),
     ("heart_fill", r#"<path d="M19 14c1.5-1.5 3-3.2 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.8 0-3 .5-4.5 2-1.5-1.5-2.7-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4 3 5.5l7 7z" fill="white"/>"#),
+    ("chart", r#"<path d="M3 3v18h18M8 17v-5M13 17V7M18 17v-8"/>"#),
     ("disc", r#"<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="2.5"/>"#),
     ("user", r#"<circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/>"#),
     ("queue", r#"<path d="M3 6h13M3 12h9M3 18h9M17 12v7l5-3.5z"/>"#),
@@ -425,7 +427,6 @@ const SHAPES: &[(&str, &str)] = &[
     ("volume", r#"<path d="M11 5 6 9H2v6h4l5 4zM15.5 8.5a5 5 0 0 1 0 7M19 5a10 10 0 0 1 0 14"/>"#),
     ("mute", r#"<path d="M11 5 6 9H2v6h4l5 4zM22 9l-6 6M16 9l6 6"/>"#),
     ("library", r#"<path d="M4 4v16M9 4v16M14 5l5 15"/>"#),
-    ("grid", r#"<rect x="4" y="4" width="6" height="6" rx="1"/><rect x="14" y="4" width="6" height="6" rx="1"/><rect x="4" y="14" width="6" height="6" rx="1"/><rect x="14" y="14" width="6" height="6" rx="1"/>"#),
     ("panel", r#"<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18"/>"#),
     ("left", r#"<path d="m15 18-6-6 6-6"/>"#),
     ("right", r#"<path d="m9 18 6-6-6-6"/>"#),
@@ -483,11 +484,11 @@ pub fn paint_rotated(painter: &egui::Painter, center: egui::Pos2, size: f32, nam
 
 /// Włącza poświatę ikon i kształtów (pasek odtwarzacza) do wywołania `glow_set(ctx, false)`.
 pub fn glow_set(ctx: &egui::Context, on: bool) {
-    ctx.data_mut(|d| d.insert_temp(egui::Id::new("glow-on"), on));
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique("glow-on"), on));
 }
 
 pub fn glow_on(ctx: &egui::Context) -> bool {
-    ctx.data(|d| d.get_temp::<bool>(egui::Id::new("glow-on"))).unwrap_or(false)
+    ctx.data(|d| d.get_temp::<bool>(egui::Id::unique("glow-on"))).unwrap_or(false)
 }
 
 pub fn paint(painter: &egui::Painter, center: egui::Pos2, size: f32, name: &str, color: Color32) {

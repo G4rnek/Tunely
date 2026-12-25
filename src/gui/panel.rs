@@ -109,18 +109,18 @@ pub fn show(g: &mut Gui, ui: &mut egui::Ui) {
     }
     // wiersze wjeżdżą z boku (`slideSwap`), gdy zakładka dopiero się pojawiła
     let now = ui.input(|i| i.time);
-    let key = egui::Id::new("panel-fresh");
+    let key = egui::Id::unique("panel-fresh");
     let (last_tab, last_seen, opened_at): (u8, f64, f64) = ui.ctx().data(|d| d.get_temp(key)).unwrap_or((255, -10.0, now));
     // „wrócił” = między klatkami panelu była klatka bez niego (a nie zwykła bezczynność)
     let frame = ui.ctx().cumulative_frame_nr();
-    let fkey = egui::Id::new("panel-frame");
+    let fkey = egui::Id::unique("panel-frame");
     let last_frame: u64 = ui.ctx().data(|d| d.get_temp(fkey)).unwrap_or(0);
     ui.ctx().data_mut(|d| d.insert_temp(fkey, frame));
     let _ = last_seen;
     let opened_at = if last_tab != tab as u8 || frame > last_frame + 1 { now } else { opened_at };
     ui.ctx().data_mut(|d| {
         d.insert_temp(key, (tab as u8, now, opened_at));
-        d.insert_temp(egui::Id::new("panel-row-n"), 0usize);
+        d.insert_temp(egui::Id::unique("panel-row-n"), 0usize);
     });
     match tab {
         Tab::Queue => queue(g, ui),
@@ -168,16 +168,16 @@ fn small_row(g: &mut Gui, ui: &mut egui::Ui, item: &Value, current: bool) -> egu
 fn fresh(ui: &egui::Ui) -> (f32, f32) {
     let now = ui.input(|i| i.time);
     let ctx = ui.ctx();
-    let tab_opened = ctx.data(|d| d.get_temp::<(u8, f64, f64)>(egui::Id::new("panel-fresh"))).map_or(now, |v| v.2);
+    let tab_opened = ctx.data(|d| d.get_temp::<(u8, f64, f64)>(egui::Id::unique("panel-fresh"))).map_or(now, |v| v.2);
     let n = ctx.data_mut(|d| {
-        let c = d.get_temp_mut_or(egui::Id::new("panel-row-n"), 0usize);
+        let c = d.get_temp_mut_or(egui::Id::unique("panel-row-n"), 0usize);
         *c += 1;
         *c - 1
     });
-    let key = egui::Id::new("panel-rows");
+    let key = egui::Id::unique("panel-rows");
     let (mut start, last): (f64, f64) = ctx.data(|d| d.get_temp(key)).unwrap_or((now, -10.0));
     let frame = ctx.cumulative_frame_nr();
-    let rkey = egui::Id::new("panel-rows-frame");
+    let rkey = egui::Id::unique("panel-rows-frame");
     let last_frame: u64 = ctx.data(|d| d.get_temp(rkey)).unwrap_or(0);
     let _ = last;
     if n == 0 && (frame > last_frame + 1 || tab_opened > start) {

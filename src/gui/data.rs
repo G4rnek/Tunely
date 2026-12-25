@@ -1,4 +1,4 @@
-﻿//! Odczyt danych w kształcie Web API (utwory, albumy, playlisty) i drobne formatowanie.
+//! Odczyt danych w kształcie Web API (utwory, albumy, playlisty) i drobne formatowanie.
 
 use serde_json::{Map, Value, json};
 
@@ -90,10 +90,14 @@ pub fn date(iso: &str, pl: bool) -> String {
         return String::new();
     }
     let (y, m, d) = (&iso[..4], iso[5..7].parse::<usize>().unwrap_or(1), iso[8..10].trim_start_matches('0'));
+    format!("{d} {} {y}", month(m, pl))
+}
+
+/// Skrót nazwy miesiąca (1–12).
+pub fn month(m: usize, pl: bool) -> &'static str {
     const EN: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
     const PL: [&str; 12] = ["sty", "lut", "mar", "kwi", "maj", "cze", "lip", "sie", "wrz", "paź", "lis", "gru"];
-    let month = if pl { PL } else { EN }[m.clamp(1, 12) - 1];
-    format!("{d} {month} {y}")
+    if pl { PL[m.clamp(1, 12) - 1] } else { EN[m.clamp(1, 12) - 1] }
 }
 
 fn pick(v: &Value, keys: &[&str]) -> Value {

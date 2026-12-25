@@ -123,10 +123,8 @@ pub fn show(g: &mut Gui, ui: &mut egui::Ui, s: &mut State) {
     ui.add_space(14.0);
     // miejsce na zakładki; same zakładki rysujemy na końcu, żeby były nad treścią i przyklejały się u góry
     let (slot, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 50.0), Sense::hover());
-    // zakładki wiszą nad przewijaną treścią; w szerokim oknie na wysokości paska górnego (obok cofania),
-    // w wąskim tuż pod nim, żeby nie wchodziły na przyciski
-    let wide = slot.width() >= s.tabs_rect.map_or(560.0, |r| r.width()) + 270.0;
-    let stuck = if wide { 1.0 } else { 58.0 };
+    // zakładki wiszą nad przewijaną treścią, tuż pod górną krawędzią ramki
+    let stuck = 8.0;
     let tabs_y = slot.min.y.max(ui.clip_rect().top() + stuck);
     let width = ui.available_width().min(860.0);
     let side = ((ui.available_width() - width) / 2.0).max(0.0);
@@ -177,11 +175,6 @@ pub fn show(g: &mut Gui, ui: &mut egui::Ui, s: &mut State) {
         s.jump = Some(i);
     }
     s.tabs_rect = Some(bar.min_rect());
-    // pasek górny nie może przeciągać okna w miejscu zakładek, bo zabrałby im kliknięcia
-    if tabs_y < ui.clip_rect().top() + 60.0 {
-        let rect = bar.min_rect();
-        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("topbar-hole"), Some(rect)));
-    }
     // `scrollTo({ behavior: 'smooth' })`: powoli rusza, przyspiesza i zwalnia przed celem
     if let Some(i) = s.jump.take() {
         s.locked = Some(i);
@@ -197,7 +190,7 @@ pub fn show(g: &mut Gui, ui: &mut egui::Ui, s: &mut State) {
             s.anim = None;
         } else {
             let e = widgets::bezier(k, (0.4, 0.0, 0.2, 1.0));
-            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("page-sbar-target"), from + (to - from) * e));
+            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("page-sbar-target"), from + (to - from) * e));
             ui.ctx().request_repaint();
         }
     }
@@ -595,7 +588,7 @@ fn appearance(g: &mut Gui, ui: &mut egui::Ui, _s: &mut State, rise: f32) {
                 g.config.blur = v;
             }
         });
-        let blur_id = egui::Id::new("blur-saved");
+        let blur_id = egui::Id::unique("blur-saved");
         let blur_saved: f32 = ui.ctx().data(|d| d.get_temp(blur_id)).unwrap_or(g.config.blur);
         let blur_now = g.config.blur;
         if !ui.input(|i| i.pointer.any_down()) {
@@ -610,7 +603,7 @@ fn appearance(g: &mut Gui, ui: &mut egui::Ui, _s: &mut State, rise: f32) {
                 g.config.grain = v;
             }
         });
-        let id = egui::Id::new("look-saved");
+        let id = egui::Id::unique("look-saved");
         let saved: f32 = ui.ctx().data(|d| d.get_temp(id)).unwrap_or(g.config.grain);
         let now = g.config.grain;
         if now != saved && !ui.input(|i| i.pointer.any_down()) {
@@ -619,6 +612,12 @@ fn appearance(g: &mut Gui, ui: &mut egui::Ui, _s: &mut State, rise: f32) {
         if !ui.input(|i| i.pointer.any_down()) {
             ui.ctx().data_mut(|d| d.insert_temp(id, now));
         }
+        let mut winter = g.config.winter;
+        widgets::setting_row(ui, &p, g.t("Winter mode"), g.t("Snow falls on the page. Grab it, roll it and build a snowman."), |ui| {
+            if widgets::switch(ui, &p, &mut winter) {
+                g.save("winter", json!(winter));
+            }
+        });
     });
 }
 
@@ -659,16 +658,7 @@ fn account(g: &mut Gui, ui: &mut egui::Ui, rise: f32) {
             }
         });
         let face = Rect::from_min_size(egui::pos2(row.left() + 18.0, row.center().y - 28.0), egui::vec2(56.0, 56.0));
-        match url.as_deref().and_then(|u| g.images.get(u, 112)) {
-            Some(texture) => {
-                egui::Image::from_texture(egui::load::SizedTexture::new(texture.id(), face.size())).corner_radius(28).paint_at(ui, face);
-            }
-            None => {
-                ui.painter().circle_filled(face.center(), 28.0, p.card2);
-                let letter: String = title.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
-                ui.painter().text(face.center(), Align2::CENTER_CENTER, letter, FontId::new(22.0, theme::bold()), p.text);
-            }
-        }
+        widgets::avatar(ui, &p, &mut g.images, url.as_deref(), &title, face);
         let client = g.config.client_id.clone();
         widgets::setting_row(ui, &p, g.t("Spotify registration"), g.t("Tunely connects with the Client ID you registered with Spotify."), |ui| {
             let font = FontId::proportional(12.5);

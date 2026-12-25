@@ -192,7 +192,7 @@ impl Reveal {
         let cover = screen.size().length() / smallest / screen.height();
         let r = size(t, cover) * screen.height() / 2.0;
         let turn = t * SECONDS * SPIN;
-        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("reveal")));
+        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("reveal")));
         painter.add(egui::Shape::mesh(mesh(run.shot.id(), screen, run.shape, r, turn, !run.entering)));
         run.t += ctx.input(|i| i.stable_dt).min(1.0 / 30.0) / SECONDS;
         if run.t >= 1.0 {

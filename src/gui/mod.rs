@@ -15,6 +15,8 @@ mod playback;
 mod reveal;
 mod settings;
 mod setup;
+mod snow;
+mod statistics;
 pub mod theme;
 mod widgets;
 
@@ -36,6 +38,9 @@ use theme::{Palette, icon};
 pub use library::Library;
 pub use pages::{Page, View};
 pub use playback::Now;
+
+/// Wysokość paska nad ramką z treścią.
+const TOPBAR: f32 = 60.0;
 
 /// Zmiana stanu wykonywana na wątku okna.
 pub type Apply = Box<dyn FnOnce(&mut Gui) + Send>;
@@ -140,6 +145,8 @@ pub struct Gui {
     pub page_cover: Option<egui::Color32>,
     window_title: String,
     pub search: String,
+    /// Fraza sprzed wyjścia z wyszukiwarki: "wstecz" i "dalej" przywracają ją.
+    left_query: String,
     pub lib: Library,
     pub home: Home,
 
@@ -160,6 +167,7 @@ pub struct Gui {
     pub full: bool,
     pub full_epoch: u64,
     reveal: reveal::Reveal,
+    snow: snow::Snow,
     /// Początek animacji wyjścia z pełnego ekranu i wejścia z powrotem do głównego widoku.
     pub full_leaving: Option<f64>,
     pub main_in: Option<f64>,
@@ -202,6 +210,7 @@ impl Gui {
             match cc.window_handle().map(|h| h.as_raw()) {
                 Ok(RawWindowHandle::Win32(h)) => {
                     theme::backdrop(h.hwnd.get() as *mut std::ffi::c_void);
+                    crate::handcursor::install(h.hwnd.get() as *mut std::ffi::c_void);
                     crate::instance::mark_window(h.hwnd.get() as *mut std::ffi::c_void);
                     crate::thumbbar::install(h.hwnd.get() as *mut std::ffi::c_void, app.bus.clone());
                     crate::tray::install(h.hwnd.get() as *mut std::ffi::c_void, app.bus.clone());
@@ -242,6 +251,7 @@ impl Gui {
             page_cover: None,
             window_title: String::new(),
             search: String::new(),
+            left_query: String::new(),
             home: Home::default(),
             now: Now::default(),
             player_running: false,
@@ -256,6 +266,7 @@ impl Gui {
             full: false,
             full_epoch: 0,
             reveal: Default::default(),
+            snow: Default::default(),
             full_leaving: None,
             main_in: None,
             likes: HashMap::new(),
@@ -480,6 +491,7 @@ impl Gui {
             g.past.clear();
             g.future.clear();
             g.search.clear();
+            g.left_query.clear();
             g.player_running = false;
             g.player_set_up = false;
             g.show_setup(None);
@@ -506,6 +518,7 @@ impl Gui {
     pub fn back(&mut self) {
         if let Some(page) = self.past.pop() {
             self.future.push(std::mem::replace(&mut self.page, page));
+            self.restore_query();
             self.open_page();
         }
     }
@@ -513,7 +526,14 @@ impl Gui {
     pub fn forward(&mut self) {
         if let Some(page) = self.future.pop() {
             self.past.push(std::mem::replace(&mut self.page, page));
+            self.restore_query();
             self.open_page();
+        }
+    }
+
+    fn restore_query(&mut self) {
+        if self.page == Page::Search && self.search.is_empty() {
+            self.search = self.left_query.clone();
         }
     }
 
@@ -521,8 +541,8 @@ impl Gui {
     pub fn open_page(&mut self) {
         self.nav += 1;
         self.scroll_to_top = true;
-        if self.page != Page::Search {
-            self.search.clear();
+        if self.page != Page::Search && !self.search.is_empty() {
+            self.left_query = std::mem::take(&mut self.search);
         }
         pages::open(self);
     }
@@ -740,7 +760,7 @@ impl Gui {
         // `transition: background, color`: kolory okładki płynnie przechodzą (na pełnym kryciu),
         // a przezroczystość z suwaka nakładamy dopiero potem, od razu i bez restartu animacji
         let now = self.ctx.input(|i| i.time);
-        let shown_id = egui::Id::new("palette-opaque");
+        let shown_id = egui::Id::unique("palette-opaque");
         let shown: Palette = self.ctx.data(|d| d.get_temp(shown_id)).unwrap_or(p);
         if self.last_theme != Some(p) {
             self.pal_anim = Some((shown, p, now));
@@ -764,7 +784,7 @@ impl Gui {
             // powierzchnie jak ramka za śpiewaną linią: jasna mgiełka, a przy białej okładce przyciemnienie
             let cover = self.now.item.as_ref().and_then(|i| data::cover(i, 64)).and_then(|u| self.images.color(&u));
             let pal = cover.map(|c| c.pal.map(|c| [f32::from(c.r()), f32::from(c.g()), f32::from(c.b())]));
-            let white = self.ctx.animate_value_with_time(egui::Id::new("mark-white"), full::whiteness(pal), 0.6);
+            let white = self.ctx.animate_value_with_time(egui::Id::unique("mark-white"), full::whiteness(pal), 0.6);
             // ramka wokół treści: ta sama mgiełka, słabsza, bo karty leżą na niej
             out.pane = full::box_fill(white, 0.55);
             out.side = egui::Color32::from_black_alpha((45.0 * white) as u8);
@@ -788,7 +808,7 @@ impl Gui {
     /// Jak bardzo włączony jest Full Dynamic (0–1); po zmianie motywu przechodzi przez 0,6 s.
     fn full_mix(&self) -> f32 {
         let to = if self.config.palette == "full" { 1.0 } else { 0.0 };
-        widgets::ease(self.ctx.animate_value_with_time(egui::Id::new("full-mix"), to, 0.6))
+        widgets::ease(self.ctx.animate_value_with_time(egui::Id::unique("full-mix"), to, 0.6))
     }
 
     // ── zdarzenia ──
@@ -874,11 +894,10 @@ impl Gui {
     // ── rysowanie ──
 
     /// Okno bez systemowej belki: przeciąganie za górny pas, podwójne kliknięcie maksymalizuje.
-    #[allow(deprecated)]
     fn drag_strip(&mut self, ui: &mut egui::Ui) {
         let area = ui.max_rect();
         let strip = egui::Rect::from_min_size(area.min, egui::vec2(area.width(), 60.0));
-        let r = ui.interact(strip, egui::Id::new("drag-strip"), egui::Sense::click_and_drag());
+        let r = ui.interact(strip, egui::Id::unique("drag-strip"), egui::Sense::click_and_drag());
         if r.double_clicked() {
             let max = ui.input(|i| i.viewport().maximized.unwrap_or(false));
             self.ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
@@ -887,7 +906,7 @@ impl Gui {
         }
     }
 
-    /// Minimalizuj / maksymalizuj / zamknij: `.wbtns` (38×28, 16 px od góry, 10 px od prawej).
+    /// Śnieżynka (włącza i wyłącza zimę) oraz minimalizuj / maksymalizuj / zamknij: 38×28, 16 px od góry, 10 px od prawej.
     fn window_buttons(&mut self, ctx: &egui::Context) {
         let p = self.p;
         egui::Area::new(egui::Id::unique("window-buttons"))
@@ -896,8 +915,10 @@ impl Gui {
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(2.0, 0.0);
                 let maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
+                // śnieg pada tylko w głównym widoku, więc i przycisk jest tylko tam
+                let first = if matches!(self.screen, Screen::Main) && !self.full && self.full_leaving.is_none() { 0 } else { 1 };
                 ui.horizontal(|ui| {
-                    for kind in 0..3 {
+                    for kind in first..4 {
                         let (rect, r) = ui.allocate_exact_size(egui::vec2(38.0, 28.0), egui::Sense::click());
                         let hovered = r.hovered();
                         // Material 3: okrągła warstwa stanu, przy naciśnięciu spłaszcza się w zaokrąglony kwadrat;
@@ -906,14 +927,14 @@ impl Gui {
                         let press = widgets::press_k(ui, r.id, r.is_pointer_button_down_on());
                         let rect = egui::Rect::from_center_size(rect.center(), egui::vec2(34.0, 28.0) * (1.0 - 0.06 * press));
                         if t > 0.0 || press > 0.01 {
-                            let fill = if kind == 2 { egui::Color32::from_rgb(0xd9, 0x3f, 0x37).gamma_multiply(t) } else { p.text.gamma_multiply(0.1 * t.max(press.min(1.0))) };
+                            let fill = if kind == 3 { egui::Color32::from_rgb(0xd9, 0x3f, 0x37).gamma_multiply(t) } else { p.text.gamma_multiply(0.1 * t.max(press.min(1.0))) };
                             ui.painter().rect_filled(rect, widgets::morph_radius(rect, 8.0, press), fill);
                         }
                         if hovered {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                         }
                         let rest = if self.full { egui::Color32::WHITE } else { p.muted };
-                        let color = widgets::lerp_color(rest, if kind == 2 { egui::Color32::WHITE } else { p.text }, t);
+                        let color = widgets::lerp_color(rest, if kind == 3 { egui::Color32::WHITE } else { p.text }, t);
                         // rysunki z viewBox 14×14 w polu 16 px
                         let s = 16.0 / 14.0 * (1.0 - 0.1 * press);
                         let o = rect.center() - egui::vec2(7.0, 7.0) * s;
@@ -921,9 +942,30 @@ impl Gui {
                         let stroke = egui::Stroke::new(1.2 * s, color);
                         match kind {
                             0 => {
-                                ui.painter().line_segment([at(3.0, 7.0), at(11.0, 7.0)], stroke);
+                                let on = self.config.winter;
+                                // wyłączona: przygaszona i przekreślona
+                                let stroke = egui::Stroke::new(stroke.width, if on { widgets::lerp_color(p.text, color, t) } else { color.gamma_multiply(0.5 + 0.25 * t) });
+                                let c = at(7.0, 7.0);
+                                for i in 0..6 {
+                                    let arm = egui::Vec2::angled((i as f32 * 60.0 - 90.0).to_radians());
+                                    ui.painter().line_segment([c, c + arm * 6.0 * s], stroke);
+                                    for side in [-1.0, 1.0] {
+                                        let twig = egui::Vec2::angled(arm.angle() + side * 0.85);
+                                        let from = c + arm * 3.4 * s;
+                                        ui.painter().line_segment([from, from + twig * 2.0 * s], stroke);
+                                    }
+                                }
+                                if !on {
+                                    // szczelina w kolorze tła, żeby kreska odcinała się od ramion
+                                    let (a, b) = (at(1.4, 1.4), at(12.6, 12.6));
+                                    ui.painter().line_segment([a, b], egui::Stroke::new(3.4 * s, p.bg));
+                                    ui.painter().line_segment([a, b], egui::Stroke::new(1.3 * s, stroke.color));
+                                }
                             }
                             1 => {
+                                ui.painter().line_segment([at(3.0, 7.0), at(11.0, 7.0)], stroke);
+                            }
+                            2 => {
                                 let _ = maximized;
                                 let r = egui::Rect::from_min_max(at(3.0, 3.0), at(11.0, 11.0));
                                 ui.painter().rect_stroke(r, egui::CornerRadius::same(1), stroke, egui::StrokeKind::Middle);
@@ -933,11 +975,16 @@ impl Gui {
                                 ui.painter().line_segment([at(10.5, 3.5), at(3.5, 10.5)], stroke);
                             }
                         }
-                        let tip = ["Minimize", "Maximize", "Close"][kind];
+                        let tip = [if self.config.winter { "Turn snow off" } else { "Turn snow on" }, "Minimize", "Maximize", "Close"][kind];
                         if r.on_hover_text(self.lang.t(tip)).clicked() {
                             let cmd = match kind {
-                                0 => egui::ViewportCommand::Minimized(true),
-                                1 => egui::ViewportCommand::Maximized(!maximized),
+                                0 => {
+                                    let on = !self.config.winter;
+                                    self.save("winter", serde_json::json!(on));
+                                    continue;
+                                }
+                                1 => egui::ViewportCommand::Minimized(true),
+                                2 => egui::ViewportCommand::Maximized(!maximized),
                                 _ => egui::ViewportCommand::Close,
                             };
                             ctx.send_viewport_cmd(cmd);
@@ -1016,7 +1063,7 @@ impl Gui {
                     let k = ((now - start) / 0.25) as f32;
                     if k < 1.0 {
                         let screen = ui.ctx().content_rect();
-                        let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::new("main-in"));
+                        let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("main-in"));
                         ui.ctx().layer_painter(layer).rect_filled(screen, CornerRadius::ZERO, self.p.bg.gamma_multiply(1.0 - widgets::ease(k)));
                         ui.ctx().request_repaint();
                     } else {
@@ -1066,7 +1113,7 @@ impl Gui {
         // o ile urośnie środek, gdy oba panele skończą animację (siatki kart liczą z tego liczbę kolumn,
         // więc nie przeskakują podczas przesuwania)
         let delta = 380.0 * (kw - f32::from(u8::from(open))) + 224.0 * (f32::from(u8::from(self.config.collapsed)) - k);
-        ctx.data_mut(|d| d.insert_temp(egui::Id::new("layout-delta"), delta));
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("layout-delta"), delta));
         if kw > 0.0 {
             let closing = !open;
             if closing {
@@ -1077,18 +1124,19 @@ impl Gui {
                 .frame(egui::Frame::new().fill(p.bg))
                 .show_separator_line(false)
                 .show(ui, |ui| {
-                    let fade = ctx.animate_bool_with_time(egui::Id::new("panel-fade"), open, if open { 0.3 } else { 0.35 });
+                    let fade = ctx.animate_bool_with_time(egui::Id::unique("panel-fade"), open, if open { 0.3 } else { 0.35 });
                     let slide = panel_anim(&ctx, "panel-slide", open, 0.75);
                     // Material 3: panel to osobna zaokrąglona powierzchnia, jak środek
                     let full = ui.max_rect();
-                    let surface = egui::Rect::from_min_max(full.min + egui::vec2(0.0, 8.0), full.max - egui::vec2(8.0, 0.0));
+                    // równo z ramką treści: nad obiema zostaje pasek (tu leżą przyciski okna)
+                    let surface = egui::Rect::from_min_max(full.min + egui::vec2(0.0, TOPBAR), full.max - egui::vec2(8.0, 0.0));
                     if surface.width() > 1.0 {
                         ui.painter().rect_filled(surface, CornerRadius::same(theme::radius::XXL), p.pane);
                     }
                     let r = ui.max_rect();
                     let area = egui::Rect::from_min_size(
-                        egui::pos2(r.left() + 12.0 + 36.0 * (1.0 - slide), r.top() + 52.0),
-                        egui::vec2(356.0, (r.height() - 62.0).max(0.0)),
+                        egui::pos2(r.left() + 12.0 + 36.0 * (1.0 - slide), r.top() + TOPBAR + 12.0),
+                        egui::vec2(356.0, (r.height() - TOPBAR - 22.0).max(0.0)),
                     );
                     let mut inner = ui.new_child(egui::UiBuilder::new().id_salt("panel-in").max_rect(area));
                     inner.set_opacity(fade);
@@ -1103,56 +1151,49 @@ impl Gui {
             .frame(egui::Frame::new().fill(p.bg))
             .show(ui, |ui| {
                 let full = ui.max_rect();
-                let pane = egui::Rect::from_min_max(full.min + egui::vec2(0.0, 8.0), full.max - egui::vec2(8.0, 0.0));
+                // nad ramką zostaje pusty pasek na cofanie, „dalej” i wyszukiwarkę
+                let pane = egui::Rect::from_min_max(full.min + egui::vec2(0.0, TOPBAR), full.max - egui::vec2(8.0, 0.0));
                 ui.painter().rect_filled(pane, CornerRadius::same(theme::radius::XXL), p.pane);
+                let bar = egui::Rect::from_min_size(full.min, egui::vec2(pane.width(), TOPBAR));
+                self.topbar(ui, bar);
                 let mut ui = ui.new_child(egui::UiBuilder::new().id_salt("pane").max_rect(pane));
                 ui.set_clip_rect(pane);
-                let ui = &mut ui;
-                // strona zajmuje cały obszar, a pasek górny leży na niej (jak `position:absolute`)
-                let area = ui.max_rect();
-                pages::show(self, ui);
-                self.topbar(ui, area);
+                pages::show(self, &mut ui);
+                if self.config.winter {
+                    let (dark, blocked) = (self.dark(), self.dialog.is_some());
+                    snow::show(&mut self.snow, &mut ui, pane, dark, blocked);
+                }
             });
     }
 
-    /// Pasek górny: leży nad stroną, bez tła. Jest na nim tylko cofanie, a na stronie wyszukiwania także pole.
-    fn topbar(&mut self, ui: &mut egui::Ui, area: egui::Rect) {
+    /// Pasek nad ramką z treścią: cofanie, „dalej” i wyszukiwarka. Pusta reszta przeciąga okno.
+    fn topbar(&mut self, ui: &mut egui::Ui, bar: egui::Rect) {
         let p = self.p;
-        let bar = egui::Rect::from_min_size(area.min, egui::vec2(area.width(), 60.0));
-        // pasek przeciąga okno i zasłania stronę pod sobą (klik nie trafia w to, co pod nim)
-        let hole = ui.ctx().data_mut(|d| d.remove_temp::<Option<egui::Rect>>(egui::Id::unique("topbar-hole"))).flatten();
-        match hole {
-            // omijamy przypięte zakładki ustawień: przeciąganie tylko po ich bokach
-            Some(h) => {
-                let left = egui::Rect::from_min_max(bar.min, egui::pos2(h.left(), bar.bottom()));
-                let right = egui::Rect::from_min_max(egui::pos2(h.right(), bar.top()), bar.max);
-                for (i, part) in [left, right].into_iter().enumerate() {
-                    let drag = ui.interact(part, egui::Id::unique(("topbar-drag", i)), egui::Sense::click_and_drag());
-                    self.drag_window(&drag);
-                }
-            }
-            None => {
-                let drag = ui.interact(bar, egui::Id::unique("topbar-drag"), egui::Sense::click_and_drag());
-                self.drag_window(&drag);
-            }
-        }
+        let drag = ui.interact(bar, egui::Id::unique("topbar-drag"), egui::Sense::click_and_drag());
+        self.drag_window(&drag);
         let panel_k = panel_anim(&self.ctx, "panel-open", self.panel.is_some(), 0.6);
-        let right = 138.0 - 122.0 * panel_k;
-        let inner = egui::Rect::from_min_max(bar.min + egui::vec2(22.0, 0.0), bar.max - egui::vec2(right, 0.0));
-        let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        // po prawej miejsce na przyciski okna; przy otwartym panelu leżą one nad nim
+        let right = 178.0 - 162.0 * panel_k;
+        let inner = egui::Rect::from_min_max(bar.min + egui::vec2(8.0, 0.0), bar.max - egui::vec2(right, 0.0));
+        let mut ui = ui.new_child(egui::UiBuilder::new().id_salt("topbar").max_rect(inner).layout(egui::Layout::left_to_right(egui::Align::Center)));
         ui.spacing_mut().item_spacing = egui::vec2(10.0, 0.0);
         let back = self.t("Back").to_string();
         if widgets::round_button(&mut ui, &p, icon::LEFT, &back, !self.past.is_empty()).clicked() {
             self.back();
         }
-        if self.page != Page::Search {
-            return;
+        let forward = self.t("Forward").to_string();
+        if widgets::round_button(&mut ui, &p, icon::RIGHT, &forward, !self.future.is_empty()).clicked() {
+            self.forward();
         }
         let width = ui.available_width().clamp(120.0, 440.0);
         let before = self.search.clone();
         let hint = self.t("What do you want to play?").to_string();
         let response = widgets::searchbox(&mut ui, &p, &mut self.search, &hint, egui::vec2(width, 38.0), 20, true, "search-main");
         if self.search != before {
+            // pisanie na innej stronie przenosi do wyników, a kursor zostaje w polu
+            if self.page != Page::Search {
+                self.go(Page::Search);
+            }
             pages::search_changed(self);
         }
         if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
@@ -1404,12 +1445,11 @@ fn apply_setting(c: &mut Config, key: &str, value: &Value) {
         "order" => c.order = serde_json::from_value(value.clone()).unwrap_or_default(),
         "sort" => c.sort = value.as_str().unwrap_or("custom").into(),
         "collapsed" => c.collapsed = flag(false),
-        "adaptive" => c.adaptive = flag(true),
+        "winter" => c.winter = flag(false),
         "outputDevice" => c.output_device = value.as_str().unwrap_or_default().into(),
-        "grid" => c.grid = flag(false),
         "palette" => c.palette = crate::config::palette_name(value.as_str().unwrap_or("dynamic")).into(),
         "grain" => c.grain = value.as_f64().unwrap_or(0.1).clamp(0.0, 1.0) as f32,
-        "blur" => c.blur = value.as_f64().unwrap_or(0.0).clamp(0.0, 1.0) as f32,
+        "blur" => c.blur = value.as_f64().unwrap_or(0.25).clamp(0.0, 1.0) as f32,
         "fps" => c.fps = value.as_u64().unwrap_or(60) as u16,
         "tray" => c.tray = flag(true),
         _ => {}
@@ -1459,6 +1499,7 @@ impl eframe::App for Gui {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        crate::handcursor::clear();
         let ctx = ui.ctx().clone();
         if let Some((on, revealed)) = self.reveal.poll(&ctx) {
             self.switch_full(on, revealed);
@@ -1520,7 +1561,7 @@ fn lerp_palette(a: &Palette, b: &Palette, k: f32) -> Palette {
 /// poniżej zera (szerokość nie jest ujemna), więc trwa dłużej i jedzie łagodnie do końca,
 /// żeby tempo wyglądało tak samo jak przy otwieraniu.
 fn panel_anim(ctx: &egui::Context, id: &str, open: bool, _secs: f32) -> f32 {
-    let t = ctx.animate_bool_with_time(egui::Id::new(id), open, if open { 0.55 } else { 0.4 });
+    let t = ctx.animate_bool_with_time(egui::Id::unique(id), open, if open { 0.55 } else { 0.4 });
     // zamykanie: szybki lot i miękkie wyhamowanie (jak pierwsza część otwierania, bez odbicia poniżej zera)
     if open { widgets::float(t) } else { t * t * t }
 }
@@ -1528,7 +1569,7 @@ fn panel_anim(ctx: &egui::Context, id: &str, open: bool, _secs: f32) -> f32 {
 /// Ziarno jak w motywach Zena: drobny szum na całym oknie (suwak 0–100 % → siła 25–100 %).
 fn grain(ctx: &egui::Context, amount: f32) {
     const SIZE: usize = 256;
-    let id = egui::Id::new("grain-texture");
+    let id = egui::Id::unique("grain-texture");
     let tex = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)).unwrap_or_else(|| {
         let mut px = Vec::with_capacity(SIZE * SIZE);
         let mut seed: u32 = 0x9e37_79b9;
@@ -1555,7 +1596,7 @@ fn grain(ctx: &egui::Context, amount: f32) {
     let screen = ctx.content_rect();
     let ppp = ctx.pixels_per_point();
     let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(screen.width() * ppp / SIZE as f32, screen.height() * ppp / SIZE as f32));
-    let layer = egui::LayerId::new(egui::Order::Debug, egui::Id::new("grain"));
+    let layer = egui::LayerId::new(egui::Order::Debug, egui::Id::unique("grain"));
     // prostokąt z teksturą i rogami okna: na Linuksie ziarno nie wychodzi poza zaokrąglone rogi
     let shape = egui::epaint::RectShape::filled(screen, CornerRadius::ZERO, egui::Color32::from_white_alpha((strength * 0.13 * 255.0) as u8))
         .with_texture(tex.id(), uv);

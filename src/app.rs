@@ -3,7 +3,8 @@
 
 use crate::auth::{self, Auth, PLAYER, PLAYER_CLIENT_ID, WEB};
 use crate::bus::{Bus, Event};
-use crate::config::{Config, Preset, valid_client_id};
+use crate::config::{Config, Preset, data_dir, valid_client_id};
+use crate::stats::{Meter, Source};
 use crate::{api, eq, output, player, session_reads, soloist, startup, storage, update};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -27,6 +28,8 @@ pub struct App {
     soloist_note: Mutex<(String, String)>,
     /// Identyfikator Soloista w Spotify Connect.
     soloist_id: Mutex<Option<String>>,
+    /// Liczy czas słuchania do strony statystyk.
+    meter: Arc<Meter>,
 }
 
 #[derive(Default)]
@@ -108,6 +111,7 @@ impl App {
             soloist: Default::default(),
             soloist_note: Mutex::new(("off".into(), String::new())),
             soloist_id: Default::default(),
+            meter: Meter::start(data_dir().join("stats.json")),
         })
     }
 
@@ -147,6 +151,7 @@ impl App {
 
     /// Zapisuje odłożone zmiany (wywoływane też przy zamykaniu).
     pub fn flush(&self) {
+        self.meter.flush();
         if self.unsaved.swap(0, Ordering::SeqCst) != 0 {
             let _ = self.config().save();
         }
@@ -371,6 +376,7 @@ impl App {
                         // zawieszony odtwarzacz zamykamy; interfejs uruchomi go od nowa
                         slot.generation += 1;
                         slot.running = None;
+                        self.meter.stop(Source::Builtin);
                         self.bus.send(Event::PlayerStopped);
                         Err("The player is restarting".into())
                     }
@@ -411,10 +417,7 @@ impl App {
                 self.bus.send(Event::Quit);
                 Ok(Value::Null)
             }
-            "playerStop" => {
-                self.stop_player().await;
-                Ok(Value::Null)
-            }
+            "stats" => serde_json::to_value(self.meter.snapshot()).map_err(|e| e.to_string()),
             "history" => Ok(storage::history()),
             "historyAdd" => {
                 storage::history_add(args)?;
@@ -493,13 +496,12 @@ impl App {
                         }
                     }
                     "collapsed" => c.collapsed = value.as_bool().unwrap_or(false),
-                    "adaptive" => c.adaptive = value.as_bool().unwrap_or(true),
+                    "winter" => c.winter = value.as_bool().unwrap_or(false),
                     "outputDevice" => {
                         c.output_device = value.as_str().unwrap_or_default().chars().take(200).collect()
                     }
-                    "grid" => c.grid = value.as_bool().unwrap_or(false),
                     "grain" => c.grain = value.as_f64().unwrap_or(0.1).clamp(0.0, 1.0) as f32,
-                    "blur" => c.blur = value.as_f64().unwrap_or(0.0).clamp(0.0, 1.0) as f32,
+                    "blur" => c.blur = value.as_f64().unwrap_or(0.25).clamp(0.0, 1.0) as f32,
                     "tray" => c.tray = value.as_bool().unwrap_or(true),
                     "fps" => {
                         if let Some(v @ (30 | 60 | 120)) = value.as_u64() {
@@ -591,6 +593,7 @@ impl App {
         if let Some(engine) = self.soloist.lock().await.take() {
             engine.stop().await;
         }
+        self.meter.stop(Source::Soloist);
         self.note_soloist("off", "");
     }
 
@@ -619,7 +622,10 @@ impl App {
         let note = move |note: soloist::Note| {
             let Some(app) = me.upgrade() else { return };
             match note {
-                soloist::Note::Player(state) => app.bus.send(Event::Player(state)),
+                soloist::Note::Player(state) => {
+                    app.meter.event(Source::Soloist, state["state"].as_str().unwrap_or_default(), state["uri"].as_str().unwrap_or_default());
+                    app.bus.send(Event::Player(state));
+                }
                 soloist::Note::LoggedIn(on) => app.note_soloist(if on { "ready" } else { "pair" }, ""),
                 soloist::Note::Error(e) => {
                     log::warn!("{e}");
@@ -628,6 +634,7 @@ impl App {
                 }
                 soloist::Note::Ended(e) => {
                     log::warn!("{e}");
+                    app.meter.stop(Source::Soloist);
                     app.note_soloist("off", &e);
                 }
             }
@@ -696,6 +703,7 @@ impl App {
         if let Some(running) = slot.running.take() {
             running.stop().await;
         }
+        self.meter.stop(Source::Builtin);
     }
 
     async fn start_player(self: Arc<Self>) -> Result<(), String> {
@@ -706,9 +714,14 @@ impl App {
         if let Some(running) = slot.running.take() {
             running.stop().await;
         }
+        self.meter.stop(Source::Builtin);
         let token = self.player_auth.token(&self.http, PLAYER_CLIENT_ID).await?;
         let bus = self.bus.clone();
-        let on_event = move |state: Value| bus.send(Event::Player(state));
+        let meter = self.meter.clone();
+        let on_event = move |state: Value| {
+            meter.event(Source::Builtin, state["state"].as_str().unwrap_or_default(), state["uri"].as_str().unwrap_or_default());
+            bus.send(Event::Player(state));
+        };
         let bus = self.bus.clone();
         let config = self.config();
         let me = Arc::downgrade(&self);
@@ -747,6 +760,7 @@ impl App {
             // zakończenie bez naszego udziału oznacza zerwane połączenie
             if slot.generation == generation {
                 slot.running = None;
+                app.meter.stop(Source::Builtin);
                 app.bus.send(Event::PlayerStopped);
             }
         });

@@ -22,9 +22,10 @@ If Windows SmartScreen appears, click **More info → Run anyway**. The app is n
 
 | Area | What it does |
 |---|---|
-| **Library** | Playlists, albums and artists in a side panel: pinning, filter, list or grid, collapsing, drag to reorder |
+| **Library** | Playlists, albums and artists in a side panel: pinning, filter, collapsing, drag to reorder |
 | **Playlists** | Colors taken from the cover, sorting by column, filter; whole playlists load at once and are cached on disk |
-| **Search** | Top result, songs, albums, artists and playlists, recent searches |
+| **Search** | A search bar above every page: top result, songs, albums, artists and playlists, recent searches |
+| **Statistics** | Minutes listened on this computer: today, week, month, year, streaks and a day-by-day calendar |
 | **Artists** | Popular songs, releases, Follow |
 | **Player** | Built-in librespot player visible in Spotify Connect, gapless playback, autoplay, media keys, audio cache (recent songs start without waiting) |
 | **Spotify Connect** | Playback state is pushed by Spotify, also for your phone or speaker, instead of being polled |
@@ -81,6 +82,7 @@ The Web API is used only for search, likes, following, recently played and devic
 
 - Client ID and settings: `%APPDATA%\Tunely\config.json`. Sign-in tokens: Windows Credential Manager.
 - Playback errors: `%LOCALAPPDATA%\Tunely\tunely.log` (no tokens). Playlist cache, covers, audio cache (up to 1 GB) and play history: `%LOCALAPPDATA%\Tunely`, each can be cleared in Settings.
+- Listening statistics (time and number of songs per day): `%LOCALAPPDATA%\Tunely\stats.json`. The file is never uploaded.
 - With the Soloist engine, the program and its data are in `%LOCALAPPDATA%\Tunely\soloist`; your Soloist key is stored there by Soloist itself.
 - The app talks to Spotify and GitHub (update check). When Spotify has no lyrics for a song, it sends the title, artist, album and length to lrclib.net.
 

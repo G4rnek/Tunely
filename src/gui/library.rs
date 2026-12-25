@@ -47,6 +47,12 @@ pub struct Library {
     searching: bool,
     focus: bool,
     dragged: Option<String>,
+    /// Gdzie (od góry wiersza) złapano przeciąganą pozycję.
+    grab: f32,
+    /// Narysowane położenie każdego wiersza (od góry listy): wiersze dojeżdżają na nowe miejsca.
+    pos: HashMap<String, f32>,
+    /// Zmiana widoku listy kasuje `pos`, żeby nic nie leciało z poprzedniego.
+    view: (Kind, bool, String, String),
     /// Rośnie przy każdej zmianie `items`; razem z ustawieniami mówi, czy lista jest aktualna.
     rev: u64,
     cache: Option<(u64, Arc<Vec<Entry>>)>,
@@ -77,6 +83,9 @@ impl Library {
             searching: false,
             focus: false,
             dragged: None,
+            grab: 0.0,
+            pos: HashMap::new(),
+            view: (Kind::Playlist, false, String::new(), String::new()),
             rev: 0,
             cache: None,
         }
@@ -357,7 +366,7 @@ pub fn show(g: &mut Gui, ui: &mut egui::Ui) {
     let collapsed = g.config.collapsed;
     let ctx = ui.ctx().clone();
     let k = collapse_progress(&ctx, collapsed);
-    ctx.data_mut(|d| d.insert_temp(egui::Id::new("lib-collapsing"), k > 0.001 && k < 0.999));
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique("lib-collapsing"), k > 0.001 && k < 0.999));
     // napisy znikają szybciej, niż się pojawiają (0,16 s / 0,3 s)
     let alpha = ctx.animate_bool_with_time(egui::Id::unique("side-text"), !collapsed, if collapsed { 0.16 } else { 0.3 });
     ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
@@ -396,7 +405,7 @@ pub fn show(g: &mut Gui, ui: &mut egui::Ui) {
     }
 
     // nawigacja: wiersze 40 px, ikona 20 px, odstęp 14
-    for (i, (page, glyph, label)) in [(Page::Home, icon::HOME, "Home"), (Page::Search, icon::SEARCH, "Search"), (Page::Settings, icon::SETTINGS, "Settings")].into_iter().enumerate() {
+    for (i, (page, glyph, label)) in [(Page::Home, icon::HOME, "Home"), (Page::Search, icon::SEARCH, "Search"), (Page::Stats, icon::CHART, "Statistics"), (Page::Settings, icon::SETTINGS, "Settings")].into_iter().enumerate() {
         if i > 0 {
             ui.add_space(2.0);
         }
@@ -461,7 +470,7 @@ pub fn show(g: &mut Gui, ui: &mut egui::Ui) {
             if rect.left() < title.right() {
                 continue;
             }
-            let r = tools.interact(rect, tools.id().with(("rm", i)), Sense::click());
+            let r = tools.interact(rect, tools.scope_id().with(("rm", i)), Sense::click());
             widgets::paint_rm(&tools, &p, rect, &r, glyph, on);
             if r.on_hover_text(g.t(tip)).clicked() && !collapsed {
                 match i {
@@ -500,7 +509,7 @@ pub fn show(g: &mut Gui, ui: &mut egui::Ui) {
         let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 12.0), Sense::hover());
         let bar = Rect::from_min_size(rect.min + egui::vec2(8.0, 0.0), egui::vec2(width * 0.7, 12.0));
         ui.painter().rect_filled(bar, CornerRadius::same(6), p.card2);
-        paint_pill(ui, &p, pill_slot, nav_goal.map(|r| (r, false)), side, 0.0, false);
+        paint_pill(ui, &p, pill_slot, nav_goal.map(|r| (r, false)), side, 0.0);
         return;
     }
     let query = g.lib.query.trim().to_lowercase();
@@ -512,15 +521,20 @@ pub fn show(g: &mut Gui, ui: &mut egui::Ui) {
         .filter(|e| !mine || e.mine)
         .collect();
     let mut actions = Vec::new();
-    let tiles = false;
     let can_drag = g.config.sort == "custom" && query.is_empty();
+    let view = (g.lib.kind, mine, query.clone(), g.config.sort.clone());
+    if g.lib.view != view {
+        g.lib.view = view;
+        g.lib.pos.clear();
+        g.lib.dragged = None;
+    }
     let playing_context =
         if g.now.playing || g.now.loading { g.now.context.clone().unwrap_or_default() } else { String::new() };
     let mut item_goal = None;
     let mut pill_enter: Option<f32> = None;
     // początek animacji wjazdu: przy pierwszym pokazaniu listy i przy zmianie zakładki / filtra „Yours”
     let now = ui.input(|i| i.time);
-    let anim_id = egui::Id::new("lib-anim");
+    let anim_id = egui::Id::unique("lib-anim");
     let (key, started): ((Kind, bool), f64) = ui.ctx().data(|d| d.get_temp(anim_id)).unwrap_or(((g.lib.kind, mine), -10.0));
     let started = if key != (g.lib.kind, mine) || started < 0.0 { now } else { started };
     ui.ctx().data_mut(|d| d.insert_temp(anim_id, ((g.lib.kind, mine), started)));
@@ -530,57 +544,101 @@ pub fn show(g: &mut Gui, ui: &mut egui::Ui) {
             widgets::empty(ui, &p, g.t("Nothing here."));
             return;
         }
-        if tiles {
-            let w = ui.available_width();
-            let cols = if collapsed { 1 } else { (((w + 2.0) / 110.0).floor() as usize).max(1) };
-            let col_w = (w - 2.0 * (cols as f32 - 1.0)) / cols as f32;
-            for chunk in shown.chunks(cols) {
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(2.0, 0.0);
-                    for e in chunk {
-                        if let Some(r) = tile(g, ui, e, col_w, k, alpha, e.uri == playing_context, &mut actions) {
-                            item_goal = Some(r);
-                        }
+        let layer = ui.layer_id();
+        let clip = ui.clip_rect();
+        // miejsce na całą listę; wiersze rysujemy sami, żeby mogły się przesuwać
+        let width = ui.available_width();
+        let (area, _) = ui.allocate_exact_size(egui::vec2(width, shown.len() as f32 * STEP - 2.0), Sense::hover());
+        let (pointer, released, dt) =
+            ui.input(|i| (i.pointer.latest_pos(), i.pointer.any_released(), i.stable_dt.min(0.05)));
+        let from = g.lib.dragged.as_ref().filter(|_| can_drag).and_then(|d| shown.iter().position(|e| e.uri == *d));
+        // podgląd trzymany w obrębie listy, nawet gdy kursor z niej wyjedzie
+        let ghost = from.zip(pointer).map(|(a, at)| {
+            (a, (at.y - g.lib.grab).clamp(clip.top() - 12.0, (clip.bottom() - ROW).max(clip.top())))
+        });
+        // (skąd, dokąd): przypięte przesuwają się tylko wśród przypiętych, reszta wśród reszty
+        let moving = ghost.map(|(a, top)| {
+            let group = g.config.pinned.contains(&shown[a].uri);
+            let same = |e: &&Entry| g.config.pinned.contains(&e.uri) == group;
+            let first = shown.iter().position(same).unwrap_or(a);
+            let last = shown.iter().rposition(same).unwrap_or(a);
+            let under = ((top + ROW / 2.0 - area.top()) / STEP).floor().max(0.0) as usize;
+            (a, under.clamp(first, last))
+        });
+        let ease = 1.0 - (-dt * 18.0).exp();
+        for (i, e) in shown.iter().enumerate() {
+            let slot = match moving {
+                Some((a, b)) if i == a => b,
+                Some((a, b)) if i > a && i <= b => i - 1,
+                Some((a, b)) if i >= b && i < a => i + 1,
+                _ => i,
+            };
+            let target = slot as f32 * STEP;
+            let at = g.lib.pos.entry(e.uri.clone()).or_insert(target);
+            *at += (target - *at) * ease;
+            if (target - *at).abs() < 0.5 {
+                *at = target;
+            } else {
+                ui.ctx().request_repaint();
+            }
+            let rect = Rect::from_min_size(egui::pos2(area.left(), area.top() + *at), egui::vec2(width, ROW));
+            if moving.is_some_and(|(a, _)| a == i) {
+                // puste miejsce, w które pozycja wpadnie po puszczeniu
+                let hole = rect.shrink(1.0);
+                let radius = CornerRadius::same(theme::radius::LARGE);
+                ui.painter().rect_filled(hole, radius, p.accent.gamma_multiply(0.10));
+                ui.painter().rect_stroke(hole, radius, Stroke::new(1.5, p.accent.gamma_multiply(0.6)), egui::StrokeKind::Inside);
+                continue;
+            }
+            // wjazd wierszy po kolei: z dołu, z odbiciem jak na wodzie
+            let t = ((now - started - (i.min(14) as f64) * 0.055) / 1.0) as f32;
+            let animating = t < 1.0;
+            let first = ui.ctx().graphics(|gr| gr.get(layer).map_or(0, |l| l.next_idx().0));
+            let before = ui.opacity();
+            if animating {
+                ui.set_opacity(before * widgets::ease(t * 2.5));
+            }
+            let dy = if animating { 40.0 * (1.0 - widgets::bounce(t)) } else { 0.0 };
+            if let Some(r) = row(g, ui, rect, e, k, alpha, can_drag, e.uri == playing_context, &mut actions) {
+                // zaznaczone tło wjeżdża razem z wierszem (ten sam ruch i to samo wygaszenie)
+                item_goal = Some(r.translate(egui::vec2(0.0, dy)));
+                pill_enter = animating.then(|| widgets::ease(t * 2.5));
+            }
+            if animating {
+                ui.set_opacity(before);
+                ui.ctx().graphics_mut(|gr| {
+                    let Some(list) = gr.get_mut(layer) else { return };
+                    for idx in first..list.next_idx().0 {
+                        list.mutate_shape(egui::layers::ShapeIdx(idx), |c| {
+                            c.shape.transform(egui::emath::TSTransform::from_translation(egui::vec2(0.0, dy)));
+                            if c.clip_rect.height() < clip.height() - 1.0 {
+                                c.clip_rect = c.clip_rect.translate(egui::vec2(0.0, dy));
+                            }
+                        });
                     }
                 });
-                ui.add_space(2.0);
+                ui.ctx().request_repaint();
             }
-        } else {
-            let layer = ui.layer_id();
-            let clip = ui.clip_rect();
-            for (i, e) in shown.iter().enumerate() {
-                if i > 0 {
-                    ui.add_space(2.0);
-                }
-                // wjazd wierszy po kolei: z dołu, z odbiciem jak na wodzie
-                let t = ((now - started - (i.min(14) as f64) * 0.055) / 1.0) as f32;
-                let animating = t < 1.0;
-                let first = ui.ctx().graphics(|gr| gr.get(layer).map_or(0, |l| l.next_idx().0));
-                let before = ui.opacity();
-                if animating {
-                    ui.set_opacity(before * widgets::ease(t * 2.5));
-                }
-                let dy = if animating { 40.0 * (1.0 - widgets::bounce(t)) } else { 0.0 };
-                if let Some(r) = row(g, ui, e, k, alpha, can_drag, e.uri == playing_context, &mut actions) {
-                    // zaznaczone tło wjeżdża razem z wierszem (ten sam ruch i to samo wygaszenie)
-                    item_goal = Some(r.translate(egui::vec2(0.0, dy)));
-                    pill_enter = animating.then(|| widgets::ease(t * 2.5));
-                }
-                if animating {
-                    ui.set_opacity(before);
-                    ui.ctx().graphics_mut(|gr| {
-                        let Some(list) = gr.get_mut(layer) else { return };
-                        for idx in first..list.next_idx().0 {
-                            list.mutate_shape(egui::layers::ShapeIdx(idx), |c| {
-                                c.shape.transform(egui::emath::TSTransform::from_translation(egui::vec2(0.0, dy)));
-                                if c.clip_rect.height() < clip.height() - 1.0 {
-                                    c.clip_rect = c.clip_rect.translate(egui::vec2(0.0, dy));
-                                }
-                            });
-                        }
-                    });
+        }
+        if let Some(((a, b), (_, top))) = moving.zip(ghost) {
+            drag_preview(g, ui, shown[a], Rect::from_min_size(egui::pos2(area.left(), top), egui::vec2(width, ROW)), alpha);
+            // przy górnej i dolnej krawędzi lista sama się przewija
+            if let Some(at) = pointer {
+                let edge = 40.0;
+                let push = ((clip.top() + edge - at.y) / edge).clamp(0.0, 1.0) - ((at.y - clip.bottom() + edge) / edge).clamp(0.0, 1.0);
+                if push != 0.0 {
+                    ui.scroll_with_delta_animation(egui::vec2(0.0, push * 520.0 * dt), egui::style::ScrollAnimation::none());
                     ui.ctx().request_repaint();
                 }
+            }
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            if released {
+                // upuszczona pozycja dojeżdża na miejsce stamtąd, gdzie ją puszczono
+                g.lib.pos.insert(shown[a].uri.clone(), top - area.top());
+                if a != b {
+                    actions.push(Action::Move(shown[a].uri.clone(), shown[b].uri.clone()));
+                }
+                ui.ctx().request_repaint();
             }
         }
         ui.add_space(10.0);
@@ -590,12 +648,12 @@ pub fn show(g: &mut Gui, ui: &mut egui::Ui) {
         // w trakcie wjazdu listy tło sztywno podąża za wierszem, bez własnej sprężyny
         let now = ui.input(|i| i.time);
         ui.ctx().data_mut(|d| {
-            d.insert_temp(egui::Id::new("lib-pill"), Glide { t: r.top(), b: r.bottom(), l: r.left(), w: r.width(), last: now, scroll: out.state.offset().y, v: [0.0; 4], gw: r.width() })
+            d.insert_temp(egui::Id::unique("lib-pill"), Glide { t: r.top(), b: r.bottom(), l: r.left(), w: r.width(), last: now, scroll: out.state.clamped_offset().y, v: [0.0; 4], gw: r.width() })
         });
     }
-    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("lib-pill-fade"), pill_enter.unwrap_or(1.0)));
-    paint_pill(ui, &p, pill_slot, goal, out.inner_rect, out.state.offset().y, tiles);
-    if ui.input(|i| i.pointer.any_released()) {
+    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("lib-pill-fade"), pill_enter.unwrap_or(1.0)));
+    paint_pill(ui, &p, pill_slot, goal, out.inner_rect, out.state.clamped_offset().y);
+    if ui.input(|i| i.pointer.any_released() || !i.pointer.primary_down()) {
         g.lib.dragged = None;
     }
     for a in actions {
@@ -656,9 +714,9 @@ fn chips(g: &mut Gui, ui: &mut egui::Ui) {
 
 /// Rysuje podświetlenie w zarezerwowanym miejscu (pod wierszami). Krawędź od strony ruchu
 /// wyprzedza tylną, więc pigułka rozciąga się i dogania cel, jak w poprzedniej wersji.
-fn paint_pill(ui: &egui::Ui, p: &super::theme::Palette, slot: egui::layers::ShapeIdx, goal: Option<(Rect, bool)>, list: Rect, scroll: f32, tiles: bool) {
+fn paint_pill(ui: &egui::Ui, p: &super::theme::Palette, slot: egui::layers::ShapeIdx, goal: Option<(Rect, bool)>, list: Rect, scroll: f32) {
     let ctx = ui.ctx();
-    let id = egui::Id::new("lib-pill");
+    let id = egui::Id::unique("lib-pill");
     let now = ui.input(|i| i.time);
     let gone_id = id.with("gone");
     let Some((goal, item)) = goal else {
@@ -683,7 +741,7 @@ fn paint_pill(ui: &egui::Ui, p: &super::theme::Palette, slot: egui::layers::Shap
         gw: goal.width(),
     });
     // zwijanie/rozwijanie panelu zmienia układ co klatkę: pigułka ma być zawsze równo z wierszem
-    let collapsing: bool = ctx.data(|d| d.get_temp(egui::Id::new("lib-collapsing"))).unwrap_or(false);
+    let collapsing: bool = ctx.data(|d| d.get_temp(egui::Id::unique("lib-collapsing"))).unwrap_or(false);
     let relayout = collapsing;
     at.gw = goal.width();
     if relayout {
@@ -749,8 +807,8 @@ fn paint_pill(ui: &egui::Ui, p: &super::theme::Palette, slot: egui::layers::Shap
     // Material 3 (szuflada nawigacji): zaznaczenie to pigułka „secondary container”, która
     // sprężyście przepływa między pozycjami (rozciąga się i dogania tylną krawędzią)
     // pozycje biblioteki: ten sam kształt co podświetlenie wiersza w tabeli utworów
-    let radius = if item && tiles { CornerRadius::same(theme::radius::XL) } else if item { CornerRadius::same(theme::radius::LARGE) } else { CornerRadius::same(theme::radius::FULL) };
-    let fade: f32 = ctx.data(|d| d.get_temp(egui::Id::new("lib-pill-fade"))).unwrap_or(1.0);
+    let radius = if item { CornerRadius::same(theme::radius::LARGE) } else { CornerRadius::same(theme::radius::FULL) };
+    let fade: f32 = ctx.data(|d| d.get_temp(egui::Id::unique("lib-pill-fade"))).unwrap_or(1.0);
     shapes.push(egui::Shape::rect_filled(rect, radius, p.sc.gamma_multiply(fade)));
     let _ = widgets::mix;
     ui.painter().with_clip_rect(clip).set(slot, egui::Shape::Vec(shapes));
@@ -782,16 +840,15 @@ fn paint_entry_art(g: &mut Gui, ui: &egui::Ui, e: &Entry, art: Rect) {
 }
 
 /// Pinezka (`.rm.pin`): widoczna po najechaniu na wiersz albo gdy pozycja jest przypięta.
-fn pin_button(g: &Gui, ui: &egui::Ui, row: &egui::Response, rect: Rect, e: &Entry, fill: Option<egui::Color32>, actions: &mut Vec<Action>) -> bool {
+fn pin_button(g: &Gui, ui: &egui::Ui, row: &egui::Response, rect: Rect, e: &Entry, actions: &mut Vec<Action>) -> bool {
     let p = g.p;
     let pinned = g.config.pinned.contains(&e.uri);
-    if !(pinned || row.hovered()) {
+    // nie `row.hovered()`: pinezka leży na wierszu, więc po najechaniu na nią wiersz przestaje być
+    // „hovered”, przycisk znikałby co drugą klatkę i kliknięcie nigdy by nie doszło
+    if !(pinned || ui.rect_contains_pointer(row.rect)) {
         return false;
     }
     let pr = ui.interact(rect, row.id.with("pin"), Sense::click());
-    if let Some(fill) = fill {
-        ui.painter().rect_filled(rect, CornerRadius::same(12), fill);
-    }
     widgets::paint_rm(ui, &p, rect, &pr, icon::PIN, pinned);
     let clicked = pr.clicked();
     pr.on_hover_text(g.t(if pinned { "Unpin" } else { "Pin" }));
@@ -801,26 +858,52 @@ fn pin_button(g: &Gui, ui: &egui::Ui, row: &egui::Response, rect: Rect, e: &Entr
     clicked
 }
 
+/// Podgląd przeciąganej pozycji: unosi się nad listą i jedzie za kursorem.
+fn drag_preview(g: &mut Gui, ui: &mut egui::Ui, e: &Entry, rect: Rect, alpha: f32) {
+    let p = g.p;
+    let layer = egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("lib-drag"));
+    let lift = ui.ctx().animate_bool_with_time_and_easing(egui::Id::unique(("lib-lift", &e.uri)), true, 0.25, widgets::spring_fast);
+    let mut top = ui.new_child(egui::UiBuilder::new().layer_id(layer).max_rect(rect));
+    top.set_clip_rect(ui.ctx().content_rect());
+    let card = rect.translate(egui::vec2(6.0 * lift, 0.0)).expand(2.0 * lift);
+    let radius = CornerRadius::same(theme::radius::LARGE);
+    let shadow = egui::Shadow { offset: [0, 8], blur: 22, spread: 0, color: egui::Color32::from_black_alpha((110.0 * lift.min(1.0)) as u8) };
+    top.painter().add(shadow.as_shape(card, radius));
+    top.painter().rect_filled(card, radius, p.sc);
+    let art = Rect::from_min_size(egui::pos2(card.left() + 10.0, card.center().y - 22.0), egui::vec2(44.0, 44.0));
+    paint_entry_art(g, &top, e, art);
+    if alpha > 0.0 && !g.config.collapsed {
+        let left = art.right() + 12.0;
+        let width = (card.right() - 12.0 - left).max(10.0);
+        let name = widgets::elided(&top, &e.name, FontId::new(14.0, theme::bold()), p.on_sc, width);
+        let sub = widgets::elided(&top, &e.sub, FontId::proportional(12.5), p.on_sc.gamma_multiply(0.8), width);
+        top.painter().galley(egui::pos2(left, card.center().y - 9.5 - name.size().y / 2.0), name, p.on_sc);
+        top.painter().galley(egui::pos2(left, card.center().y + 10.5 - sub.size().y / 2.0), sub, p.on_sc);
+    }
+}
+
+/// Wysokość wiersza i krok listy (z odstępem 2 px).
+const ROW: f32 = 58.0;
+const STEP: f32 = 60.0;
+
 /// `.li`: wiersz 58 px (odstęp 7/8, okładka 44 px, nazwa 500, podpis 12,5 px).
 #[allow(clippy::too_many_arguments)]
-fn row(g: &mut Gui, ui: &mut egui::Ui, e: &Entry, k: f32, alpha: f32, can_drag: bool, playing: bool, actions: &mut Vec<Action>) -> Option<Rect> {
+fn row(g: &mut Gui, ui: &mut egui::Ui, rect: Rect, e: &Entry, k: f32, alpha: f32, can_drag: bool, playing: bool, actions: &mut Vec<Action>) -> Option<Rect> {
     let p = g.p;
     let collapsed = g.config.collapsed;
-    let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 58.0), Sense::click_and_drag());
+    let r = ui.interact(rect, ui.scope_id().with(("lib-row", &e.uri)), Sense::click_and_drag());
     let on = g.page == e.page;
     // poza widokiem tylko zajmujemy miejsce: bez układania tekstu i pobierania okładek
     // (zapas na animację wjazdu wierszy)
     if !ui.is_rect_visible(rect.expand(60.0)) {
         return on.then_some(rect);
     }
-    let drop = g.lib.dragged.as_ref().is_some_and(|d| *d != e.uri) && r.contains_pointer();
-    if r.hovered() && !on {
+
+    if ui.rect_contains_pointer(rect) && !on && g.lib.dragged.is_none() {
         // ten sam kształt co zaznaczenie pozycji
         ui.painter().rect_filled(rect, CornerRadius::same(theme::radius::LARGE), p.hover);
     }
-    if drop {
-        ui.painter().hline(rect.x_range(), rect.top() + 1.0, Stroke::new(2.0, p.accent));
-    }
+
     let art = Rect::from_min_size(egui::pos2(rect.left() + 8.0 + 2.0 * k, rect.top() + 7.0), egui::vec2(44.0, 44.0));
     paint_entry_art(g, ui, e, art);
     let mut pin_clicked = false;
@@ -839,7 +922,7 @@ fn row(g: &mut Gui, ui: &mut egui::Ui, e: &Entry, k: f32, alpha: f32, can_drag: 
         let painter = ui.painter().clone();
         painter.galley(egui::pos2(text_left, rect.center().y - 9.5 - name.size().y / 2.0), name, p.text);
         painter.galley(egui::pos2(text_left, rect.center().y + 10.5 - sub.size().y / 2.0), sub, p.muted);
-        pin_clicked = pin_button(g, ui, &r, pin, e, None, actions);
+        pin_clicked = pin_button(g, ui, &r, pin, e, actions);
     } else if alpha > 0.0 {
         // przy zwijaniu tekst gaśnie w miejscu
         let text_left = art.right() + 12.0;
@@ -849,58 +932,13 @@ fn row(g: &mut Gui, ui: &mut egui::Ui, e: &Entry, k: f32, alpha: f32, can_drag: 
     }
     if can_drag && r.drag_started() {
         g.lib.dragged = Some(e.uri.clone());
-    }
-    if let Some(from) = g.lib.dragged.clone()
-        && from != e.uri
-        && r.contains_pointer()
-        && ui.input(|i| i.pointer.any_released())
-    {
-        actions.push(Action::Move(from, e.uri.clone()));
+        g.lib.grab = ui.input(|i| i.pointer.press_origin()).map_or(ROW / 2.0, |at| (at.y - rect.top()).clamp(0.0, ROW));
     }
     widgets::hand(&r);
     if r.clicked() && !pin_clicked {
         actions.push(Action::Open(e.page.clone()));
     }
     let r = if collapsed { r.on_hover_text(&e.name) } else { r };
-    context_menu(g, &r, e, actions);
-    on.then_some(rect)
-}
-
-/// Kafelek siatki biblioteki (`.library.tiles .li`).
-#[allow(clippy::too_many_arguments)]
-fn tile(g: &mut Gui, ui: &mut egui::Ui, e: &Entry, width: f32, k: f32, alpha: f32, playing: bool, actions: &mut Vec<Action>) -> Option<Rect> {
-    let p = g.p;
-    let collapsed = g.config.collapsed;
-    let (pad_x, pad_y) = (8.0 - 2.0 * k, 7.0 - 3.0 * k);
-    let size = width - 2.0 * pad_x;
-    let text_h = 40.0 * (1.0 - k);
-    let height = pad_y * 2.0 + size + 6.0 * (1.0 - k) + text_h;
-    let (rect, r) = ui.allocate_exact_size(egui::vec2(width, height), Sense::click());
-    let on = g.page == e.page;
-    if r.hovered() && !on {
-        ui.painter().rect_filled(rect, CornerRadius::same(theme::radius::XL), p.hover);
-    }
-    let art = Rect::from_min_size(rect.min + egui::vec2(pad_x, pad_y), egui::vec2(size, size));
-    paint_entry_art(g, ui, e, art);
-    if alpha > 0.0 && text_h > 1.0 {
-        let top = art.bottom() + 6.0;
-        let name = widgets::elided(ui, &e.name, FontId::new(14.0, medium()), if playing { p.accent } else { p.text }, size);
-        let sub = widgets::elided(ui, &e.sub, FontId::proportional(12.5), p.muted, size);
-        let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
-        painter.galley(egui::pos2(art.left(), top + 10.5 - name.size().y / 2.0), name.clone(), p.text);
-        painter.galley(egui::pos2(art.left(), top + 30.5 - sub.size().y / 2.0), sub, p.muted);
-        let _ = alpha;
-    }
-    let mut pin_clicked = false;
-    if !collapsed {
-        let pin = Rect::from_min_size(egui::pos2(rect.right() - 40.0, rect.top() + 10.0), egui::vec2(30.0, 30.0));
-        pin_clicked = pin_button(g, ui, &r, pin, e, Some(p.side), actions);
-    }
-    widgets::hand(&r);
-    if r.clicked() && !pin_clicked {
-        actions.push(Action::Open(e.page.clone()));
-    }
-    let r = r.on_hover_text(&e.name);
     context_menu(g, &r, e, actions);
     on.then_some(rect)
 }

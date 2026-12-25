@@ -17,6 +17,8 @@ mod resample;
 mod session_reads;
 mod soloist;
 mod startup;
+mod handcursor;
+mod stats;
 mod storage;
 mod thumbbar;
 mod tray;

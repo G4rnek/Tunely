@@ -6,7 +6,7 @@
 use super::data::{self, slim};
 use super::library::{self, Kind};
 use super::theme::{Palette, bold, icon, serif};
-use super::{Gui, Sink, settings, widgets};
+use super::{Gui, Sink, settings, statistics, widgets};
 use crate::app::App;
 use eframe::egui::{self, Align, Align2, Color32, CornerRadius, FontId, Layout, Rect, RichText, Sense, Stroke, UiBuilder};
 use serde_json::{Value, json};
@@ -23,6 +23,7 @@ pub enum Page {
     Album(String),
     Artist(String),
     Settings,
+    Stats,
 }
 
 // ── tabela utworów ──
@@ -171,7 +172,7 @@ fn table(g: &mut Gui, ui: &mut egui::Ui, list: &mut TrackList) {
         return;
     }
     // w trakcie rozwijania („See more”) tło ma animowaną wysokość, więc rogi zostają zaokrąglone
-    let bg_h: Option<f32> = ui.ctx().data_mut(|d| d.remove_temp(egui::Id::new("table-bg-h")));
+    let bg_h: Option<f32> = ui.ctx().data_mut(|d| d.remove_temp(egui::Id::unique("table-bg-h")));
     let bg = bg_h.map_or(frame, |h| Rect::from_min_size(frame.min, egui::vec2(frame.width(), h)));
     ui.painter().with_clip_rect(ui.clip_rect().union(bg)).rect_filled(bg, CornerRadius::same(super::theme::radius::XL), p.card);
     let inner = frame.shrink(1.0);
@@ -972,6 +973,7 @@ pub enum View {
     Playlist { head: Option<Value>, saved: Option<bool>, followers: Option<u64>, list: TrackList },
     Artist(Artist),
     Settings(settings::State),
+    Stats(statistics::State),
 }
 
 /// Czy obiekt jest w bibliotece (zapisany album, obserwowany wykonawca, zapisana playlista).
@@ -1173,6 +1175,7 @@ pub fn open(g: &mut Gui) {
             g.view = View::Settings(settings::State::default());
             settings::open(g);
         }
+        Page::Stats => g.view = View::Stats(statistics::State::default()),
     }
 }
 
@@ -1492,7 +1495,7 @@ pub fn show(g: &mut Gui, ui: &mut egui::Ui) {
         .id_salt(("page", nav))
         .auto_shrink([false, false])
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
-    let target_id = egui::Id::new("page-sbar-target");
+    let target_id = egui::Id::unique("page-sbar-target");
     if let Some(v) = ui.ctx().data_mut(|d| d.remove_temp::<f32>(target_id)) {
         scroll = scroll.vertical_scroll_offset(v);
     }
@@ -1502,7 +1505,7 @@ pub fn show(g: &mut Gui, ui: &mut egui::Ui) {
     }
     // `.page.show { animation: fade .3s }`: każda nowa strona (też powrót na Home) jasnieje, nie przeskakuje
     let now = ui.input(|i| i.time);
-    let fade_key = egui::Id::new("page-fade");
+    let fade_key = egui::Id::unique("page-fade");
     // (strona, początek animacji, czy treść już się wczytała)
     let (seen_nav, started, ready): (u64, f64, bool) = ui.ctx().data(|d| d.get_temp(fade_key)).unwrap_or((u64::MAX, now, false));
     let (started, ready) = if seen_nav != nav as u64 { (now, false) } else { (started, ready) };
@@ -1515,7 +1518,7 @@ pub fn show(g: &mut Gui, ui: &mut egui::Ui) {
         ui.ctx().request_repaint();
     }
     // treść, która dochodzi później (lista utworów, albumy wykonawcy…), dostaje własny wjazd
-    let grow_key = egui::Id::new("page-grow");
+    let grow_key = egui::Id::unique("page-grow");
     let (gnav, seen_h, from_h, grow_at): (u64, f32, f32, f64) =
         ui.ctx().data(|d| d.get_temp(grow_key)).unwrap_or((u64::MAX, 0.0, f32::MAX, 0.0));
     let (seen_h, from_h, grow_at) = if gnav != nav as u64 { (0.0, f32::MAX, 0.0) } else { (seen_h, from_h, grow_at) };
@@ -1524,7 +1527,7 @@ pub fn show(g: &mut Gui, ui: &mut egui::Ui) {
         ui.ctx().request_repaint();
     }
     // „See more” w środku strony: (czas kliknięcia, wysokość ekranu, od której leci nowa treść)
-    let more: Option<(f64, f32)> = ui.ctx().data(|d| d.get_temp(egui::Id::new("more-anim"))).filter(|(at, _): &(f64, f32)| now - at < STAGGER + FLY);
+    let more: Option<(f64, f32)> = ui.ctx().data(|d| d.get_temp(egui::Id::unique("more-anim"))).filter(|(at, _): &(f64, f32)| now - at < STAGGER + FLY);
     if more.is_some() {
         ui.ctx().request_repaint();
     }
@@ -1534,8 +1537,8 @@ pub fn show(g: &mut Gui, ui: &mut egui::Ui) {
         let layer = ui.layer_id();
         let first = ui.ctx().graphics(|gr| gr.get(layer).map_or(0, |l| l.next_idx().0));
         let view_rect = ui.clip_rect();
-        // `.page`: odstęp na pasek górny (60 + 12), po bokach 24, na dole 32
-        egui::Frame::new().inner_margin(egui::Margin { left: 24, right: 24, top: 72, bottom: 32 }).show(ui, |ui| {
+        // `.page`: u góry 16 (pasek górny leży nad ramką), po bokach 24, na dole 32
+        egui::Frame::new().inner_margin(egui::Margin { left: 24, right: 24, top: 16, bottom: 32 }).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 0.0;
             match &mut view {
@@ -1547,6 +1550,7 @@ pub fn show(g: &mut Gui, ui: &mut egui::Ui) {
                 View::Playlist { head, saved, followers, list } => playlist(g, ui, head.as_ref(), *saved, *followers, list),
                 View::Artist(a) => artist(g, ui, a),
                 View::Settings(s) => settings::show(g, ui, s),
+                View::Stats(s) => statistics::show(g, ui, s),
             }
         });
         if age < STAGGER + FLY || growing || more.is_some() {
@@ -1594,7 +1598,7 @@ pub fn show(g: &mut Gui, ui: &mut egui::Ui) {
             });
         }
     });
-    g.page_scroll = out.state.offset().y;
+    g.page_scroll = out.state.clamped_offset().y;
     // treść doszła z sieci dopiero po wejściu: wtedy animacja wjazdu rusza od nowa razem z nią
     let filled = out.content_size.y > 520.0;
     let started = if !ready && filled && now - started > 0.12 { now } else { started };
@@ -1602,7 +1606,7 @@ pub fn show(g: &mut Gui, ui: &mut egui::Ui) {
     let h = out.content_size.y;
     let (seen_h, from_h, grow_at) = if seen_h > 0.0 && h > seen_h + 60.0 && now - started > 0.1 { (h, seen_h, now) } else { (h, from_h, grow_at) };
     ui.ctx().data_mut(|d| d.insert_temp(grow_key, (nav as u64, seen_h, from_h, grow_at)));
-    overlay_bar(ui, &g.p, out.inner_rect, out.content_size.y, out.state.offset().y, nav);
+    overlay_bar(ui, &g.p, out.inner_rect, out.content_size.y, out.state.clamped_offset().y, nav);
     // w trakcie rysowania można było przejść na inną stronę: wtedy stary widok przepada
     if g.nav == nav && matches!(g.view, View::None) {
         g.view = view;
@@ -1901,7 +1905,7 @@ fn artist(g: &mut Gui, ui: &mut egui::Ui, a: &mut Artist) {
         // „See more”: nowe wiersze (i to, co pod nimi) wpływają od dołu tą samą „wodną” animacją co treść strony
         // rozwijanie jak akordeon: tabela płynnie rośnie (albo maleje), nowe wiersze odsłania dolna krawędź,
         // a to, co pod nią, zjeżdża razem z nią
-        let k = ui.ctx().animate_bool_with_time_and_easing(ui.id().with("top-all"), a.all, 0.45, widgets::ease).clamp(0.0, 1.0);
+        let k = ui.ctx().animate_bool_with_time_and_easing(ui.scope_id().with("top-all"), a.all, 0.45, widgets::ease).clamp(0.0, 1.0);
         let n = if a.all || k > 0.0 { 10 } else { 5 };
         let shown: Vec<Value> = a.top.iter().take(n).cloned().collect();
         let shown_has_plays = shown.iter().any(|t| t["playcount"].is_number());
@@ -1917,7 +1921,7 @@ fn artist(g: &mut Gui, ui: &mut egui::Ui, a: &mut Artist) {
             let mut clip = ui.clip_rect();
             clip.max.y = clip.max.y.min(rect.bottom());
             child.set_clip_rect(clip);
-            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("table-bg-h"), h));
+            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("table-bg-h"), h));
             table(g, &mut child, &mut list);
             ui.ctx().request_repaint();
         } else {
@@ -1970,7 +1974,7 @@ fn home(g: &mut Gui, ui: &mut egui::Ui) {
     ui.painter().galley(egui::pos2(row.left(), row.center().y - title.size().y / 2.0), title, p.text);
     ui.add_space(6.0);
     widgets::text_line(ui, g.t("What shall we listen to today?"), FontId::proportional(15.0), p.muted, 22.5);
-    let fade = egui::Id::new("home-fade");
+    let fade = egui::Id::unique("home-fade");
     if g.home.loaded.is_none() {
         ui.ctx().animate_value_with_time(fade, 0.0, 0.0);
         widgets::skeleton_grid(ui, &p, 2);
@@ -2195,7 +2199,7 @@ fn grid(g: &mut Gui, ui: &mut egui::Ui, kind: &str, items: &[Value]) {
     let width = ui.available_width();
     let gap = 14.0;
     // liczba kolumn wg szerokości po zakończeniu animacji paneli: karty płynnie się zmieniają, bez skoków
-    let delta: f32 = ui.ctx().data(|d| d.get_temp(egui::Id::new("layout-delta"))).unwrap_or(0.0);
+    let delta: f32 = ui.ctx().data(|d| d.get_temp(egui::Id::unique("layout-delta"))).unwrap_or(0.0);
     // układ liczony z bieżącej szerokości: karty zawsze idą równo z animacją paneli (bez opóźnienia)
     // liczba kolumn wg szerokości docelowej, więc rozmiar kart rośnie albo maleje monotonicznie
     let settled = (width + delta).max(160.0);
@@ -2208,7 +2212,7 @@ fn grid(g: &mut Gui, ui: &mut egui::Ui, kind: &str, items: &[Value]) {
     let rows = items.len().div_ceil(cols);
     let card_h = size + 49.75;
     let target_h = if rows == 0 { 0.0 } else { rows as f32 * card_h + (rows as f32 - 1.0) * gap };
-    let base = ui.id().with(("grid", kind, items.len()));
+    let base = ui.scope_id().with(("grid", kind, items.len()));
     // sama zmiana szerokości (animacja panelu) przesuwa karty równo z układem; sprężyna tylko przy zmianie liczby kolumn
     let cols_id = base.with("cols");
     let prev_cols: Option<usize> = ui.ctx().data(|d| d.get_temp(cols_id));
@@ -2337,13 +2341,14 @@ fn overlay_bar(ui: &mut egui::Ui, p: &super::theme::Palette, view: egui::Rect, c
     if range <= 1.0 {
         return;
     }
-    let id = egui::Id::new(("sbar", salt));
+    let id = egui::Id::unique(("sbar", salt));
     let now = ui.input(|i| i.time);
     let last: (f32, f64) = ui.ctx().data(|d| d.get_temp(id)).unwrap_or((offset, -10.0));
     let moved = (last.0 - offset).abs() > 0.01;
     let seen = if moved { now } else { last.1 };
     ui.ctx().data_mut(|d| d.insert_temp(id, (offset, seen)));
-    let inset = 60.0;
+    // omija zaokrąglony róg ramki
+    let inset = 20.0;
     let track = view.height() - inset - 8.0;
     let size = (track * view.height() / content).max(28.0);
     let travel = (track - size).max(1.0);
@@ -2360,7 +2365,7 @@ fn overlay_bar(ui: &mut egui::Ui, p: &super::theme::Palette, view: egui::Rect, c
     let hot = ui.ctx().animate_bool_with_time(id.with("h"), response.hovered() || response.dragged(), 0.15);
     if response.dragged() {
         let v = (offset + response.drag_delta().y * range / travel).clamp(0.0, range);
-        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("page-sbar-target"), v));
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("page-sbar-target"), v));
         ui.ctx().request_repaint();
     }
     if shown > 0.0 {

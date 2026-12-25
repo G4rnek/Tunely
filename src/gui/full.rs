@@ -2,8 +2,6 @@
 //! sprężynującą zmianą utworu, tekst piosenki wsuwany z boku, linie z płynnym skalowaniem i przewijaniem.
 //! Pasek odtwarzacza zostaje na dole, tak jak w oryginale (`inset: 0 0 var(--playerh)`).
 
-#![allow(deprecated)] // Id::new: identyfikatory z tekstu są tu w pełni wystarczające
-
 use super::theme::{icon, serif};
 use super::{Gui, LyricsState, data, playback, widgets};
 use eframe::egui::{self, Align, Color32, CornerRadius, FontId, Id, Layout, Mesh, Rect, RichText, Sense, pos2, vec2};
@@ -127,7 +125,7 @@ fn listen(st: &mut State, playing: bool, now: f64) {
 pub fn backdrop(g: &mut Gui, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
     let now = ui.input(|i| i.time);
-    let id = Id::new("backdrop-state");
+    let id = Id::unique("backdrop-state");
     let mut st: State = ctx.data_mut(|d| d.get_temp(id)).unwrap_or_default();
     let item = g.now.item.clone();
     let url = item.as_ref().and_then(|i| data::cover(i, 64));
@@ -181,7 +179,7 @@ pub fn show(g: &mut Gui, ui: &mut egui::Ui) {
     } else {
         let screen = ctx.content_rect();
         let at = Rect::from_min_size(pos2(screen.right() - 24.0 - 40.0, screen.bottom() - 24.0 - 40.0), vec2(40.0, 40.0));
-        egui::Area::new(Id::new("full-os-exit")).order(egui::Order::Foreground).fixed_pos(at.min).show(&ctx, |ui| {
+        egui::Area::new(Id::unique("full-os-exit")).order(egui::Order::Foreground).fixed_pos(at.min).show(&ctx, |ui| {
             let (rect, r) = ui.allocate_exact_size(vec2(40.0, 40.0), Sense::click());
             let hover = ctx.animate_bool_with_time(r.id.with("h"), r.hovered(), 0.15);
             ui.painter().circle_filled(rect.center(), 20.0, Color32::from_black_alpha((70.0 + 70.0 * hover) as u8));
@@ -193,8 +191,8 @@ pub fn show(g: &mut Gui, ui: &mut egui::Ui) {
         });
     }
     let leave = if g.full { 0.0 } else { g.full_leaving.map_or(0.0, |s| progress(now, s, 0.5)) };
-    ctx.data_mut(|d| d.insert_temp(Id::new("full-leave"), leave));
-    let sid = Id::new("full-state");
+    ctx.data_mut(|d| d.insert_temp(Id::unique("full-leave"), leave));
+    let sid = Id::unique("full-state");
     let mut st: State = ctx.data_mut(|d| d.get_temp(sid)).unwrap_or_default();
     // nowe wejście w pełny ekran (a nie chwilowa bezczynność przy odświeżaniu) zaczyna animacje od nowa
     if st.epoch != g.full_epoch {
@@ -502,7 +500,7 @@ fn bars(painter: &egui::Painter, rect: Rect, t: f32, state: &mut Vec<f32>, bands
 fn finish(ctx: &egui::Context, ui: &egui::Ui, painter: &egui::Painter, screen: Rect, now: f64, st: &State, sid: Id) {
     let k = progress(now, st.entered, 0.3);
     // wyjście to odwrotność wejścia: pod koniec widok gaśnie do tła (tylko środek, pasek zostaje)
-    let leave: f32 = ctx.data(|d| d.get_temp(Id::new("full-leave"))).unwrap_or(0.0);
+    let leave: f32 = ctx.data(|d| d.get_temp(Id::unique("full-leave"))).unwrap_or(0.0);
     let cover = (1.0 - ease(k)).max(ease(((leave - 0.4) / 0.6).clamp(0.0, 1.0)));
     if cover > 0.0 {
         painter.rect_filled(screen, CornerRadius::ZERO, BASE.gamma_multiply(cover));
@@ -593,14 +591,14 @@ fn synced(g: &mut Gui, ui: &mut egui::Ui, painter: &egui::Painter, rect: Rect, w
             continue;
         }
         let row = Rect::from_min_size(pos2(rect.left(), y), vec2(wrap, h)).intersect(rect);
-        let mut on = ui.ctx().animate_value_with_time(Id::new(("full-line", uri, i)), if current == Some(i) { 1.0 } else { 0.0 }, 0.45);
+        let mut on = ui.ctx().animate_value_with_time(Id::unique(("full-line", uri, i)), if current == Some(i) { 1.0 } else { 0.0 }, 0.45);
         on = ease(on);
         // fala: linie wypływają kolejno, im dalej od aktywnej, tym później i z większym przesunięciem
         let dist = (i as f32 - center as f32).abs().min(7.0) / 7.0;
         let wave = ease(((open - 0.55 * dist) / 0.45).clamp(0.0, 1.0));
         let mut opacity = (0.28 + 0.72 * on) * wave;
         if row.width() > 0.0 && row.height() > 0.0 {
-            let r = ui.interact(row, Id::new(("full-line-hit", i)), Sense::click());
+            let r = ui.interact(row, Id::unique(("full-line-hit", i)), Sense::click());
             if r.hovered() && current != Some(i) {
                 opacity = opacity.max(0.65 * wave);
                 widgets::hand(&r);
@@ -623,7 +621,7 @@ fn synced(g: &mut Gui, ui: &mut egui::Ui, painter: &egui::Painter, rect: Rect, w
         let glow = opacity * on;
         // ramka ma własne, szybsze wygaszanie: po zmianie wersu nie mogą świecić dwie naraz
         let active = current == Some(i);
-        let boxed = edge * wave * ui.ctx().animate_value_with_time(Id::new(("full-box", uri, i)), if active { 1.0 } else { 0.0 }, if active { 0.22 } else { 0.08 });
+        let boxed = edge * wave * ui.ctx().animate_value_with_time(Id::unique(("full-box", uri, i)), if active { 1.0 } else { 0.0 }, if active { 0.22 } else { 0.08 });
         if boxed > 0.02 {
             let text_area = galley.rows.iter().fold(Rect::NOTHING, |all, row| all.union(row.rect()));
             let mut s = scalloped(text_area.translate(pos.to_vec2()).expand2(vec2(20.0, 9.0)), boxed, whiteness(st.liq_pal));
