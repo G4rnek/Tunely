@@ -8,7 +8,6 @@ fn previous_pid() -> Option<u32> {
     std::env::args().find_map(|a| a.strip_prefix(AFTER_UPDATE).and_then(|p| p.parse::<u32>().ok()))
 }
 
-#[cfg(windows)]
 mod imp {
     use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM};
     use windows_sys::Win32::System::Threading::{
@@ -109,37 +108,5 @@ mod imp {
     }
 }
 
-#[cfg(not(windows))]
-mod imp {
-    use std::time::{Duration, Instant};
-
-    /// Po aktualizacji czeka (najwyżej 15 s), aż poprzednia wersja całkiem się zamknie.
-    pub fn wait_for_previous() {
-        let Some(pid) = super::previous_pid() else { return };
-        let start = Instant::now();
-        while std::path::Path::new(&format!("/proc/{pid}")).exists() && start.elapsed() < Duration::from_secs(15) {
-            std::thread::sleep(Duration::from_millis(100));
-        }
-    }
-
-    /// Plik z blokadą trzymaną przez cały czas działania aplikacji (system zwalnia ją sam po zamknięciu).
-    pub struct Instance(#[allow(dead_code)] std::fs::File);
-
-    /// `None`, gdy Tunely już działa.
-    pub fn acquire() -> Option<Instance> {
-        let dir = crate::config::data_dir();
-        let _ = std::fs::create_dir_all(&dir);
-        let Ok(file) = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("instance.lock")) else {
-            return Some(Instance(std::fs::File::open("/dev/null").ok()?));
-        };
-        match file.try_lock() {
-            Ok(()) => Some(Instance(file)),
-            Err(std::fs::TryLockError::WouldBlock) => None,
-            Err(_) => Some(Instance(file)),
-        }
-    }
-}
-
 pub use imp::{acquire, wait_for_previous};
-#[cfg(windows)]
 pub use imp::mark_window;

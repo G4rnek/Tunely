@@ -140,7 +140,7 @@ pub fn backdrop(g: &mut Gui, ui: &mut egui::Ui) {
     let dt = ((now - st.beat_last) as f32).clamp(0.0, 0.05);
     st.beat_last = now;
     let screen = ctx.content_rect();
-    let radius = CornerRadius::same(super::window_radius(&ctx));
+    let radius = CornerRadius::ZERO;
     ui.painter().rect_filled(screen, radius, BASE);
     let flowing = liquid(ui, &mut st, pal, false, dt, screen, 1.0, 0.9, g.config.blur);
     ui.painter().add(flowing);
@@ -175,11 +175,7 @@ pub fn show(g: &mut Gui, ui: &mut egui::Ui) {
     if !g.os_full || !g.full {
         egui::Panel::bottom("player")
             .exact_size(96.0)
-            .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(18, 0)).corner_radius({
-                // Linux: dolne rogi okna zaokrąglone jak reszta okna
-                let r = super::window_radius(&ctx);
-                CornerRadius { nw: 0, ne: 0, sw: r, se: r }
-            }))
+            .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(18, 0)))
             .show_separator_line(false)
             .show(ui, |ui| playback::bar(g, ui));
     } else {
@@ -247,7 +243,7 @@ pub fn show(g: &mut Gui, ui: &mut egui::Ui) {
         let _ = dim;
         let window = ctx.content_rect();
         let flowing = liquid(ui, &mut st, pal, g.now.playing, dt, window, glass, 0.78 + 0.22 * flash, g.config.blur);
-        let base = egui::Shape::rect_filled(window, CornerRadius::same(super::window_radius(&ctx)), BASE);
+        let base = egui::Shape::rect_filled(window, CornerRadius::ZERO, BASE);
         root.set(under, egui::Shape::Vec(vec![base, flowing, vignette(window)]));
 
 

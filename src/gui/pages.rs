@@ -1955,21 +1955,10 @@ fn greeting(g: &Gui) -> String {
 
 /// Godzina czasu lokalnego (bez dodatkowej biblioteki: przez Windows).
 fn chrono_hour() -> u32 {
-    #[cfg(windows)]
     unsafe {
         let mut t: windows_sys::Win32::Foundation::SYSTEMTIME = std::mem::zeroed();
         windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t);
         u32::from(t.wHour)
-    }
-    // Linux: godzina lokalna z polecenia `date` (bez dodatkowej biblioteki)
-    #[cfg(not(windows))]
-    {
-        std::process::Command::new("date")
-            .arg("+%H")
-            .output()
-            .ok()
-            .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok())
-            .unwrap_or(12)
     }
 }
 

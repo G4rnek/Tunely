@@ -1,9 +1,7 @@
-//! Uruchamianie razem z systemem: w Windows klucz Run bieżącego użytkownika,
-//! w Linuksie plik `~/.config/autostart/tunely.desktop` (standard XDG).
+//! Uruchamianie razem z systemem: klucz Run bieżącego użytkownika.
 
 pub const MINIMIZED: &str = "--minimized";
 
-#[cfg(windows)]
 mod imp {
     use super::MINIMIZED;
     use winreg::{RegKey, enums::HKEY_CURRENT_USER};
@@ -39,48 +37,6 @@ mod imp {
                 _ => Ok(()),
             },
         }
-    }
-}
-
-#[cfg(not(windows))]
-mod imp {
-    use super::MINIMIZED;
-    use std::path::PathBuf;
-
-    fn file() -> Option<PathBuf> {
-        let config = std::env::var_os("XDG_CONFIG_HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
-        Some(config.join("autostart").join("tunely.desktop"))
-    }
-
-    pub fn get() -> &'static str {
-        match file().and_then(|f| std::fs::read_to_string(f).ok()) {
-            Some(text) if text.contains(MINIMIZED) => "minimized",
-            Some(_) => "window",
-            None => "off",
-        }
-    }
-
-    pub fn set(mode: &str) -> Result<(), String> {
-        let path = file().ok_or("No home directory")?;
-        if mode != "window" && mode != "minimized" {
-            return match std::fs::remove_file(&path) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
-                _ => Ok(()),
-            };
-        }
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        let extra = if mode == "minimized" { format!(" {MINIMIZED}") } else { String::new() };
-        let text = format!(
-            "[Desktop Entry]\nType=Application\nName=Tunely\nExec=\"{}\"{extra}\nX-GNOME-Autostart-enabled=true\n",
-            exe.display()
-        );
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        }
-        std::fs::write(&path, text).map_err(|e| e.to_string())
     }
 }
 

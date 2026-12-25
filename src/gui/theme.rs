@@ -176,8 +176,7 @@ pub fn hsl(h: f32, s: f32, l: f32) -> Color32 {
 
 pub fn apply(ctx: &egui::Context, p: &Palette) {
     let mut v = if p.dark { Visuals::dark() } else { Visuals::light() };
-    // Linux: tło okna z zaokrąglonymi rogami rysuje `Gui::draw`, panele nie mogą go zakrywać
-    v.panel_fill = if cfg!(windows) { p.bg } else { Color32::TRANSPARENT };
+    v.panel_fill = p.bg;
     // okienka i menu zostają kryjące, żeby dało się je czytać nad treścią
     v.window_fill = if p.dark { Palette::DARK.card } else { p.card.to_opaque() };
     v.extreme_bg_color = if p.dark { Palette::DARK.card } else { p.card };
@@ -272,17 +271,8 @@ pub fn serif_medium() -> FontFamily {
 }
 
 fn system_font(file: &str) -> Option<Vec<u8>> {
-    #[cfg(windows)]
-    {
-        let dir = std::env::var_os("WINDIR").map_or_else(|| "C:\\Windows".into(), std::path::PathBuf::from);
-        std::fs::read(dir.join("Fonts").join(file)).ok()
-    }
-    // Linux: czcionki Windows zwykle nie istnieją; zostają wbudowane (Google Sans Flex, Inter)
-    #[cfg(not(windows))]
-    {
-        let _ = file;
-        None
-    }
+    let dir = std::env::var_os("WINDIR").map_or_else(|| "C:\\Windows".into(), std::path::PathBuf::from);
+    std::fs::read(dir.join("Fonts").join(file)).ok()
 }
 
 /// Czcionki Windows: Segoe UI do tekstu, Georgia do nagłówków, a ikony to SVG (Lucide).
@@ -543,7 +533,6 @@ pub const PIXEL_COLORS: [(&str, f32, f32); 10] = [
 ];
 
 /// Akryl Windows 11 pod przezroczystym oknem (rozmyty pulpit), ciemny tryb i zaokrąglone rogi.
-#[cfg(windows)]
 pub fn backdrop(hwnd: *mut std::ffi::c_void) {
     use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
     const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;

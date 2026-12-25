@@ -14,14 +14,8 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
 pub const KEY_PAGE: &str = "https://developer.spotify.com/dashboard/soloist";
-#[cfg(windows)]
 const URL: &str = "https://soloist-builds.spotifycdn.com/soloist_release_windows_x86_64.zip";
-#[cfg(not(windows))]
-const URL: &str = "https://soloist-builds.spotifycdn.com/soloist_release_x86_64.tar.gz";
-#[cfg(windows)]
 const EXE: &str = "soloist.exe";
-#[cfg(not(windows))]
-const EXE: &str = "soloist";
 const MAX_SIZE: u64 = 300 << 20;
 /// Kod wyjścia Soloista: wersja wygasła (każda działa 90 dni od wydania).
 const EXPIRED: i32 = 10;
@@ -48,9 +42,7 @@ pub fn device_name(name: &str) -> String {
 }
 
 fn quiet(program: impl AsRef<std::ffi::OsStr>) -> Command {
-    #[allow(unused_mut)]
     let mut c = Command::new(program);
-    #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
@@ -114,10 +106,7 @@ fn unpack(archive: &Path, fresh: &Path) -> Result<(), String> {
     let _ = std::fs::remove_dir_all(fresh);
     std::fs::create_dir_all(fresh).map_err(|e| e.to_string())?;
     // tar z Windows (od 10) rozpakowuje też ZIP; pełna ścieżka, żeby nie trafić na inny program
-    #[cfg(windows)]
     let tar = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into())).join("System32").join("tar.exe");
-    #[cfg(not(windows))]
-    let tar = PathBuf::from("tar");
     let done = quiet(tar).arg("-xf").arg(archive).arg("-C").arg(fresh).output().map_err(|e| format!("Could not unpack Soloist: {e}"))?;
     if !done.status.success() {
         return Err(format!("Could not unpack Soloist: {}", String::from_utf8_lossy(&done.stderr).trim()));
@@ -178,7 +167,6 @@ fn expired() -> String {
 // ── działający program ──
 
 /// Zamyka Soloista razem z Tunely, także po awarii.
-#[cfg(windows)]
 fn tie(child: &Child) {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::System::JobObjects::*;
@@ -217,6 +205,8 @@ pub struct Engine {
     task: tokio::task::JoinHandle<()>,
     /// Ustawienia, z którymi wystartował; po ich zmianie trzeba go uruchomić ponownie.
     pub launch: (String, bool),
+    /// Fale i tło w rytm muzyki; żyje tak długo jak silnik.
+    _ear: crate::output::Listener,
 }
 
 impl Engine {
@@ -280,14 +270,13 @@ pub async fn start(name: String, normalisation: bool, volume: u8, note: impl Fn(
         .arg(&dir)
         .arg("-C")
         .arg(root().join("cache"))
-        .args(["-z", "1024", "--ws", "127.0.0.1:0", "-i", &volume.min(100).to_string()])
+        .args(["-z", "1024", "--ws", "127.0.0.1:0", "--verbose", "-i", &volume.min(100).to_string()])
         .args(["--volume-normalization", if normalisation { "normal" } else { "off" }])
         .stdin(Stdio::null())
         .stdout(out)
         .stderr(err)
         .spawn()
         .map_err(|e| format!("Could not start Soloist: {e}"))?;
-    #[cfg(windows)]
     tie(&child);
     let mut process = Process(child);
 
@@ -310,8 +299,18 @@ pub async fn start(name: String, normalisation: bool, volume: u8, note: impl Fn(
     let shared = logged_in.clone();
     let task = tokio::spawn(async move {
         let mut player = Track::default();
+        let mut told = false;
+        // po sparowaniu program nie musi sam zgłosić zalogowania, więc do tego czasu dopytujemy
+        let mut ask = tokio::time::interval(Duration::from_secs(2));
         loop {
             tokio::select! {
+                _ = ask.tick() => {
+                    if !*shared.lock().unwrap_or_else(|e| e.into_inner())
+                        && socket.send(Message::text(json!({ "type": "command", "command": "get_auth_state" }).to_string())).await.is_err()
+                    {
+                        break;
+                    }
+                }
                 message = socket.next() => {
                     let text = match message {
                         Some(Ok(Message::Text(text))) => text,
@@ -322,8 +321,12 @@ pub async fn start(name: String, normalisation: bool, volume: u8, note: impl Fn(
                     match event["type"].as_str().unwrap_or_default() {
                         "auth_state" => {
                             let on = event["logged_in"] == true;
-                            *shared.lock().unwrap_or_else(|e| e.into_inner()) = on;
-                            note(Note::LoggedIn(on));
+                            let before = std::mem::replace(&mut *shared.lock().unwrap_or_else(|e| e.into_inner()), on);
+                            // odpowiedzi na dopytywanie nie zmieniają nic, dopóki stan jest ten sam
+                            if before != on || !told {
+                                told = true;
+                                note(Note::LoggedIn(on));
+                            }
                         }
                         "error" => note(Note::Error(format!("Soloist: {}", event["message"].as_str().unwrap_or_default()))),
                         _ => {}
@@ -349,7 +352,13 @@ pub async fn start(name: String, normalisation: bool, volume: u8, note: impl Fn(
         }
         note(Note::Ended(why(code, &log)));
     });
-    Ok(Engine { tx, logged_in, task, launch: (name, normalisation) })
+    Ok(Engine {
+        tx,
+        logged_in,
+        task,
+        launch: (name, normalisation),
+        _ear: crate::output::Listener::start(),
+    })
 }
 
 fn epoch_ms() -> i64 {

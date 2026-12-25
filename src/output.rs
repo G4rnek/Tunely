@@ -34,6 +34,92 @@ const CHUNK: usize = 4096;
 const BANDS: usize = 8;
 static LEVELS: [AtomicU32; BANDS] = [const { AtomicU32::new(0) }; BANDS];
 
+/// Poziomy mierzy wtedy nasłuch wyjścia systemu (gra Soloist), a nie nasz odtwarzacz.
+static EXTERNAL: AtomicBool = AtomicBool::new(false);
+
+/// Nasłuch tego, co gra domyślne wyjście Windows (WASAPI loopback). Soloist nie oddaje nam dźwięku,
+/// więc fale i tło liczymy z tego. Upuszczenie kończy nasłuch.
+pub struct Listener(Option<std::sync::mpsc::Sender<()>>);
+
+impl Listener {
+    pub fn start() -> Self {
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        EXTERNAL.store(true, Ordering::Relaxed);
+        std::thread::spawn(move || listen(stopped));
+        Self(Some(stop))
+    }
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        drop(self.0.take());
+        EXTERNAL.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Licznik paczek z nasłuchu: gdy nic nie gra, Windows ich nie przysyła.
+static HEARD: AtomicU64 = AtomicU64::new(0);
+
+fn listen(stopped: std::sync::mpsc::Receiver<()>) {
+    use rodio::cpal::traits::StreamTrait;
+    use std::sync::mpsc::RecvTimeoutError;
+    let mut open: Option<(rodio::cpal::Stream, Option<String>)> = None;
+    let broken = Arc::new(AtomicBool::new(false));
+    let (mut seen, mut ticks) = (0, 0u32);
+    loop {
+        // po zmianie domyślnego wyjścia albo błędzie otwieramy od nowa (sprawdzamy co sekundę)
+        if ticks % 10 == 0 && (broken.swap(false, Ordering::Relaxed) || open.as_ref().is_none_or(|(_, name)| *name != default_device_name())) {
+            open = capture(broken.clone()).map(|s| (s, default_device_name()));
+            if let Some((stream, _)) = &open {
+                let _ = stream.play();
+            }
+        }
+        ticks = ticks.wrapping_add(1);
+        if stopped.recv_timeout(Duration::from_millis(100)) != Err(RecvTimeoutError::Timeout) {
+            break;
+        }
+        let heard = HEARD.load(Ordering::Relaxed);
+        if heard == seen {
+            for level in &LEVELS {
+                level.store(0, Ordering::Relaxed);
+            }
+        }
+        seen = heard;
+    }
+}
+
+fn capture(broken: Arc<AtomicBool>) -> Option<rodio::cpal::Stream> {
+    use rodio::cpal::SampleFormat;
+    let device = rodio::cpal::default_host().default_output_device()?;
+    let config = device.default_output_config().ok()?;
+    let (channels, rate) = (usize::from(config.channels()).max(1), config.sample_rate().0);
+    let mut meter = Meter::default();
+    let failed = move |_| broken.store(true, Ordering::Relaxed);
+    // strumień wejściowy na urządzeniu wyjściowym to w WASAPI właśnie nasłuch
+    match config.sample_format() {
+        SampleFormat::F32 => device.build_input_stream(
+            &config.config(),
+            move |data: &[f32], _: &_| {
+                HEARD.fetch_add(1, Ordering::Relaxed);
+                data.chunks_exact(channels).for_each(|f| meter.push(f[0], rate, true));
+            },
+            failed,
+            None,
+        ),
+        SampleFormat::I16 => device.build_input_stream(
+            &config.config(),
+            move |data: &[i16], _: &_| {
+                HEARD.fetch_add(1, Ordering::Relaxed);
+                data.chunks_exact(channels).for_each(|f| meter.push(f32::from(f[0]) / 32768.0, rate, true));
+            },
+            failed,
+            None,
+        ),
+        _ => return None,
+    }
+    .ok()
+}
+
 /// Ostatnio zmierzone poziomy 8 pasm (RMS), od najniższego do najwyższego.
 pub fn bands() -> [f32; BANDS] {
     std::array::from_fn(|i| f32::from_bits(LEVELS[i].load(Ordering::Relaxed)))
@@ -123,7 +209,7 @@ struct Meter {
 }
 
 impl Meter {
-    fn push(&mut self, x: f32, rate: u32) {
+    fn push(&mut self, x: f32, rate: u32, heard: bool) {
         // filtry jednobiegunowe o rosnącej częstotliwości granicznej; pasmo = różnica sąsiednich
         const ALPHA: [f32; BANDS - 1] = [0.012, 0.03, 0.065, 0.12, 0.22, 0.4, 0.65];
         let mut prev = 0.0;
@@ -140,8 +226,12 @@ impl Meter {
         self.count += 1;
         if self.count >= rate / 60 {
             let n = self.count as f32;
+            // gdy słucha nasłuch systemu, cisza naszego odtwarzacza nie może go nadpisywać
+            let publish = heard == EXTERNAL.load(Ordering::Relaxed);
             for (i, s) in self.sum.iter_mut().enumerate() {
-                LEVELS[i].store((*s / n).sqrt().to_bits(), Ordering::Relaxed);
+                if publish {
+                    LEVELS[i].store((*s / n).sqrt().to_bits(), Ordering::Relaxed);
+                }
                 *s = 0.0;
             }
             self.count = 0;
@@ -227,7 +317,7 @@ impl Iterator for Feed {
         self.channel = (self.channel + 1) % NUM_CHANNELS;
         if self.silent {
             if first {
-                self.meter.push(0.0, self.rate);
+                self.meter.push(0.0, self.rate, false);
             }
             return Some(0.0);
         }
@@ -235,7 +325,7 @@ impl Iterator for Feed {
         self.pipe.consumed.fetch_add(1, Ordering::Relaxed);
         // poziom mierzymy przed regulacją głośności, żeby tło reagowało tak samo przy każdej głośności
         if first {
-            self.meter.push(sample * self.fade, self.rate);
+            self.meter.push(sample * self.fade, self.rate, false);
         }
         Some((sample * self.gain * self.fade).clamp(-1.0, 1.0))
     }
@@ -465,5 +555,18 @@ mod tests {
         heard.extend(take(20_000)); // kończy się brakiem danych
         assert_eq!(*heard.last().unwrap(), 0.0);
         assert!(largest_step(&heard) < 0.002, "{}", largest_step(&heard));
+    }
+
+    /// Wymaga karty dźwiękowej, więc tylko ręcznie: `cargo test -- --ignored`.
+    #[test]
+    #[ignore]
+    fn system_output_is_heard() {
+        let _ear = Listener::start();
+        let mut stream = OutputStreamBuilder::open_default_stream().unwrap();
+        stream.log_on_drop(false);
+        // bardzo cichy ton (ok. -50 dB)
+        stream.mixer().add(rodio::source::SineWave::new(220.0).amplify(0.003).take_duration(Duration::from_millis(1500)));
+        std::thread::sleep(Duration::from_millis(1000));
+        assert!(bands().iter().any(|l| *l > 0.0), "{:?}", bands());
     }
 }

@@ -18,15 +18,8 @@ mod session_reads;
 mod soloist;
 mod startup;
 mod storage;
-#[cfg(windows)]
 mod thumbbar;
-#[cfg(windows)]
 mod tray;
-/// Pasek miniatury istnieje tylko w Windows.
-#[cfg(not(windows))]
-mod thumbbar {
-    pub fn set_playing(_: bool) {}
-}
 mod update;
 
 use eframe::egui;
@@ -39,9 +32,9 @@ fn icon() -> egui::IconData {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     logfile::init();
     update::cleanup();
-    // po aktualizacji nowa wersja czeka, aÅ¼ stara siÄ™ zamknie
+    // po aktualizacji nowa wersja czeka, aż stara się zamknie
     instance::wait_for_previous();
-    // drugie uruchomienie tylko pokazuje okno, ktÃ³re juÅ¼ dziaÅ‚a
+    // drugie uruchomienie tylko pokazuje okno, które już działa
     let Some(_instance) = instance::acquire() else {
         return Ok(());
     };

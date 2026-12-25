@@ -92,30 +92,11 @@ fn dir(var: &str) -> PathBuf {
         .join("Tunely")
 }
 
-/// Linux: katalogi XDG (`~/.local/share/Tunely`, `~/.config/Tunely`).
-#[cfg(not(windows))]
-fn xdg(var: &str, fallback: &str) -> PathBuf {
-    std::env::var_os(var)
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(fallback)))
-        .unwrap_or_else(std::env::temp_dir)
-        .join("Tunely")
-}
-
 pub fn data_dir() -> PathBuf {
-    #[cfg(windows)]
-    return dir("LOCALAPPDATA");
-    #[cfg(not(windows))]
-    return xdg("XDG_DATA_HOME", ".local/share");
+    dir("LOCALAPPDATA")
 }
 
 fn path() -> PathBuf {
-    #[cfg(not(windows))]
-    let _ = dir;
-    #[cfg(not(windows))]
-    return xdg("XDG_CONFIG_HOME", ".config").join("config.json");
-    #[cfg(windows)]
     dir("APPDATA").join("config.json")
 }
 

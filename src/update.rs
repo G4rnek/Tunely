@@ -10,11 +10,7 @@ use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 
 const REPO: &str = "G4rnek/Tunely";
-#[cfg(windows)]
 const ASSET: &str = "Tunely.exe";
-/// Linux: jeden plik wykonywalny x86_64 w wydaniu.
-#[cfg(not(windows))]
-const ASSET: &str = "Tunely-linux-x86_64";
 const MAX_SIZE: u64 = 300 << 20;
 
 pub struct Release {
@@ -168,17 +164,8 @@ async fn download(
     let mut head = [0u8; 4];
     std::io::Read::read_exact(&mut std::fs::File::open(path).map_err(|e| e.to_string())?, &mut head)
         .map_err(|e| e.to_string())?;
-    #[cfg(windows)]
     if &head[..2] != b"MZ" {
         return Err("The downloaded file is not a Windows program".into());
-    }
-    #[cfg(not(windows))]
-    {
-        if &head != b"\x7fELF" {
-            return Err("The downloaded file is not a Linux program".into());
-        }
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
     }
     Ok(())
 }

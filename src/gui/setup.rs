@@ -12,11 +12,13 @@ pub struct Setup {
     /// Komunikat pod formularzem: (tekst, czy błąd).
     pub message: Option<(String, bool)>,
     pub busy: bool,
+    /// Pola Soloista, te same co w ustawieniach.
+    pub soloist: super::settings::State,
 }
 
 impl Setup {
     pub fn new(client_id: &str) -> Self {
-        Self { client_id: client_id.to_string(), message: None, busy: false }
+        Self { client_id: client_id.to_string(), message: None, busy: false, soloist: Default::default() }
     }
 }
 
@@ -29,6 +31,7 @@ fn sign_in(g: &mut Gui) {
         Ok(_) => {
             g.config = g.app.config();
             g.screen = Screen::Boot;
+            g.after_login = true;
             g.boot();
         }
         Err(e) => {
@@ -53,14 +56,37 @@ pub fn show(g: &mut Gui, ui: &mut egui::Ui) {
                 ui.label(widgets::muted(&p, g.t("Tunely uses your own Spotify app. It takes two minutes, once.")).size(15.0));
                 ui.add_space(24.0);
             });
-            let width = ui.available_width().min(560.0);
+            let width = ui.available_width().min(720.0);
             let left = ((ui.available_width() - width) / 2.0).max(0.0);
             ui.horizontal(|ui| {
                 ui.add_space(left);
-                ui.allocate_ui_with_layout(egui::vec2(width, 0.0), Layout::top_down(Align::Min), |ui| form(g, ui));
+                ui.allocate_ui_with_layout(egui::vec2(width, 0.0), Layout::top_down(Align::Min), |ui| {
+                    player(g, ui);
+                    ui.add_space(12.0);
+                    form(g, ui);
+                });
             });
         });
     });
+}
+
+/// Najpierw wybór odtwarzacza; przy Soloiście od razu jego program, klucz i parowanie.
+fn player(g: &mut Gui, ui: &mut egui::Ui) {
+    let p = g.p;
+    egui::Frame::new().fill(p.card).corner_radius(CornerRadius::same(24)).inner_margin(4).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let Screen::Setup(s) = &mut g.screen else { return };
+        let mut fields = std::mem::take(&mut s.soloist);
+        super::settings::engine(g, ui, &mut fields);
+        if let Screen::Setup(s) = &mut g.screen {
+            s.soloist = fields;
+        }
+    });
+    if g.config.soloist() {
+        ui.add_space(8.0);
+        ui.add(egui::Label::new(widgets::muted(&p, g.t("Soloist only plays the music. The library and search still use your own Spotify app, so sign in below too.")).size(12.5)).wrap());
+    }
 }
 
 fn step(ui: &mut egui::Ui, p: &super::theme::Palette, n: usize, text: &str) {

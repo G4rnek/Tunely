@@ -48,6 +48,24 @@ pub struct State {
     tabs_rect: Option<Rect>,
 }
 
+/// Zmienia silnik odtwarzania (ustawienia i pytanie przy starcie).
+pub fn set_engine(g: &mut Gui, engine: String) {
+    g.config.engine = engine.clone();
+    // poprzedni silnik milknie; następne odtworzenie rusza już w nowym
+    if g.is_local() {
+        let at = g.now.position();
+        g.now.set_position(at);
+        g.now.device = None;
+        g.now.playing = false;
+        g.now.loading = false;
+    }
+    g.call("engine", json!(engine), |g, r| {
+        if let Err(e) = r {
+            g.error(&e);
+        }
+    });
+}
+
 pub fn open(g: &mut Gui) {
     g.call("storage", Value::Null, |g, r| {
         if let (Ok(v), super::View::Settings(s)) = (r, &mut g.view) {
@@ -105,6 +123,11 @@ pub fn show(g: &mut Gui, ui: &mut egui::Ui, s: &mut State) {
     ui.add_space(14.0);
     // miejsce na zakładki; same zakładki rysujemy na końcu, żeby były nad treścią i przyklejały się u góry
     let (slot, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 50.0), Sense::hover());
+    // zakładki wiszą nad przewijaną treścią; w szerokim oknie na wysokości paska górnego (obok cofania),
+    // w wąskim tuż pod nim, żeby nie wchodziły na przyciski
+    let wide = slot.width() >= s.tabs_rect.map_or(560.0, |r| r.width()) + 270.0;
+    let stuck = if wide { 1.0 } else { 58.0 };
+    let tabs_y = slot.min.y.max(ui.clip_rect().top() + stuck);
     let width = ui.available_width().min(860.0);
     let side = ((ui.available_width() - width) / 2.0).max(0.0);
     ui.horizontal_top(|ui| {
@@ -126,7 +149,7 @@ pub fn show(g: &mut Gui, ui: &mut egui::Ui, s: &mut State) {
             ui.add_space(40.0);
         });
     });
-    // zakładki: przewijają się razem ze stroną (pod paskiem górnym nie ma już tła), skok do sekcji
+    // zakładki: zostają u góry przy przewijaniu, kliknięcie skacze do sekcji
     let top = ui.clip_rect().top();
     // jak w starej wersji: po kliknięciu trzymamy wybraną zakładkę, aż ktoś sam przewinie
     if s.locked.is_some() {
@@ -142,17 +165,28 @@ pub fn show(g: &mut Gui, ui: &mut egui::Ui, s: &mut State) {
     let active = s.locked.unwrap_or(spy);
     let names = ["Playback", "Equalizer", "Appearance", "Account", "Storage", "About"];
     let options: Vec<(usize, String)> = names.iter().enumerate().map(|(i, n)| (i, g.t(n).to_string())).collect();
-    let area = Rect::from_min_size(slot.min, egui::vec2(slot.width(), 44.0));
+    let area = Rect::from_min_size(egui::pos2(slot.min.x, tabs_y), egui::vec2(slot.width(), 44.0));
     let mut bar = ui.new_child(egui::UiBuilder::new().max_rect(area).layout(Layout::top_down(Align::Center)));
-    if let Some(i) = widgets::set_tabs(&mut bar, &p, &options, &active) {
+    // sama pigułka kryjąca (pod nią przechodzi treść), bez pasa tła na całą szerokość
+    let solid = theme::Palette { card: g.last_theme.unwrap_or(p).card2.to_opaque(), ..p };
+    // klik w przerwę między zakładkami nie trafia w to, co pod spodem
+    if let Some(r) = s.tabs_rect {
+        ui.interact(r, egui::Id::unique("settings-tabs-block"), Sense::click());
+    }
+    if let Some(i) = widgets::set_tabs(&mut bar, &solid, &options, &active) {
         s.jump = Some(i);
     }
     s.tabs_rect = Some(bar.min_rect());
+    // pasek górny nie może przeciągać okna w miejscu zakładek, bo zabrałby im kliknięcia
+    if tabs_y < ui.clip_rect().top() + 60.0 {
+        let rect = bar.min_rect();
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("topbar-hole"), Some(rect)));
+    }
     // `scrollTo({ behavior: 'smooth' })`: powoli rusza, przyspiesza i zwalnia przed celem
     if let Some(i) = s.jump.take() {
         s.locked = Some(i);
         let from = g.page_scroll;
-        let to = (from + s.tops[i] - top - 68.0).max(0.0);
+        let to = (from + s.tops[i] - top - stuck - 56.0).max(0.0);
         let secs = 0.35 + 0.35 * ((to - from).abs() / 3000.0).min(1.0) as f64;
         s.anim = Some((now, from, to, secs));
     }
@@ -221,11 +255,10 @@ fn playback(g: &mut Gui, ui: &mut egui::Ui, s: &mut State, rise: f32) {
                 }
             });
         }
-        if cfg!(windows) {
+        {
             let mut tray = g.config.tray;
             widgets::setting_row(ui, &p, g.t("Keep playing in the tray"), g.t("Closing the window hides Tunely next to the clock instead of quitting."), |ui| {
                 if widgets::switch(ui, &p, &mut tray) {
-                    #[cfg(windows)]
                     crate::tray::set_enabled(tray);
                     g.save("tray", json!(tray));
                 }
@@ -408,26 +441,13 @@ fn slider(ui: &mut egui::Ui, p: &theme::Palette, rect: Rect, value: &mut f32, la
 }
 
 /// Wybór silnika: wbudowany albo Spotify Soloist z konfiguracją krok po kroku.
-fn engine(g: &mut Gui, ui: &mut egui::Ui, s: &mut State) {
+pub fn engine(g: &mut Gui, ui: &mut egui::Ui, s: &mut State) {
     let p = g.p;
     let current = g.config.engine.clone();
     widgets::setting_row(ui, &p, g.t("Playback engine"), g.t("Soloist is Spotify's own player. Choose it if songs do not play with the built-in one. Requires Premium."), |ui| {
         let options = [("builtin".to_string(), g.t("Built-in").to_string()), ("soloist".into(), "Soloist".into())];
         if let Some(v) = widgets::segmented(ui, &p, &options, &current) {
-            g.config.engine = v.clone();
-            // poprzedni silnik milknie; następne odtworzenie rusza już w nowym
-            if g.is_local() {
-                let at = g.now.position();
-                g.now.set_position(at);
-                g.now.device = None;
-                g.now.playing = false;
-                g.now.loading = false;
-            }
-            g.call("engine", json!(v), |g, r| {
-                if let Err(e) = r {
-                    g.error(&e);
-                }
-            });
+            set_engine(g, v);
         }
     });
     if current != "soloist" {
@@ -440,8 +460,12 @@ fn engine(g: &mut Gui, ui: &mut egui::Ui, s: &mut State) {
     let run = |g: &mut Gui, s: &mut State, cmd: &'static str, args: Value| {
         s.soloist_busy = true;
         g.call(cmd, args, |g, r| {
+            // te same pola są w ustawieniach i na ekranie logowania
             if let super::View::Settings(s) = &mut g.view {
                 s.soloist_busy = false;
+            }
+            if let super::Screen::Setup(setup) = &mut g.screen {
+                setup.soloist.soloist_busy = false;
             }
             if let Err(e) = r {
                 g.error(&e);
@@ -476,7 +500,7 @@ fn engine(g: &mut Gui, ui: &mut egui::Ui, s: &mut State) {
         return;
     }
     let (label, hint) = match state.as_str() {
-        "ready" => (g.t("Ready"), g.t("Music plays through Soloist. The equalizer, output choice, audio quality and waves moving to the music work only with the built-in player.").to_string()),
+        "ready" => (g.t("Ready"), g.t("Music plays through Soloist. The equalizer, output choice and audio quality work only with the built-in player.").to_string()),
         "pair" => (g.t("Waiting for pairing"), g.lang.f("Open the Spotify app on this network, tap the devices icon and choose \"{0}\". You do this once.", &[&crate::soloist::device_name(&g.config.device_name)])),
         "starting" => (g.t("Starting…"), String::new()),
         _ => (g.t("Stopped"), status["error"].as_str().map(|e| g.lang.error(e)).unwrap_or_default()),

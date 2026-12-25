@@ -181,6 +181,8 @@ pub struct Gui {
     /// Płynna zmiana kolorów (motyw, okładka): paleta wyjściowa, docelowa i czas startu.
     pal_anim: Option<(Palette, Palette, f64)>,
     test: devtest::Test,
+    /// Właśnie się zalogowano na ekranie startowym.
+    after_login: bool,
     /// „Zakończ” (menu, ikona, aktualizacja): wtedy zamknięcie nie chowa do zasobnika.
     quitting: bool,
 }
@@ -195,7 +197,6 @@ impl Gui {
         let p = if dark { Palette::DARK } else { Palette::LIGHT };
         theme::apply(&ctx, &p);
         let (tx, rx) = channel();
-        #[cfg(windows)]
         let media = {
             use raw_window_handle::{HasWindowHandle, RawWindowHandle};
             match cc.window_handle().map(|h| h.as_raw()) {
@@ -210,9 +211,6 @@ impl Gui {
                 _ => None,
             }
         };
-        // Linux: klawisze multimedialne i panel odtwarzania przez MPRIS (D-Bus), bez uchwytu okna
-        #[cfg(not(windows))]
-        let media = Media::new(std::ptr::null_mut(), app.bus.clone());
         widgets::set_fps(config.fps);
         let images = Images::new(ctx.clone(), rt.clone(), app.http().clone());
         let mut gui = Self {
@@ -273,6 +271,7 @@ impl Gui {
             last_theme: Some(p),
             pal_anim: None,
             test: devtest::Test::new(),
+            after_login: false,
             quitting: false,
         };
         if std::env::args().any(|a| a == crate::startup::MINIMIZED) {
@@ -428,6 +427,14 @@ impl Gui {
         self.go(Page::Home);
         library::reload_all(self);
         self.restore_last();
+        // po zalogowaniu z wybranym Soloistem, któremu brakuje programu albo klucza: od razu do ustawień
+        if std::mem::take(&mut self.after_login) && self.config.soloist() {
+            self.call("soloistStatus", Value::Null, |g, r| {
+                if r.is_ok_and(|s| s["installed"] != true || s["key"] != true) {
+                    g.go(Page::Settings);
+                }
+            });
+        }
         if let Some(e) = offline {
             self.error(&e);
         }
@@ -452,6 +459,11 @@ impl Gui {
         let mut s = setup::Setup::new(&self.config.client_id);
         s.message = message.map(|m| (self.lang.error(&m), true));
         self.screen = Screen::Setup(s);
+        self.call("soloistStatus", Value::Null, |g, r| {
+            if let Ok(v) = r {
+                g.soloist = v;
+            }
+        });
     }
 
     pub fn sign_out(&mut self) {
@@ -825,7 +837,6 @@ impl Gui {
             self.ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.window_title = title;
         }
-        #[cfg(windows)]
         crate::tray::update(&self.window_title, [self.t("Show Tunely"), self.t("Play / pause"), self.t("Next"), self.t("Previous"), self.t("Quit")]);
         let Some(media) = self.media.as_mut() else { return };
         let Some(item) = self.now.item.as_ref() else {
@@ -968,14 +979,6 @@ impl Gui {
     }
 
     fn draw(&mut self, ui: &mut egui::Ui) {
-        // Linux: okno bez ramki nie ma zaokrąglonych rogów od systemu (w Windows 11 robi to DWM),
-        // więc tło okna rysujemy sami jako zaokrąglony prostokąt na przezroczystym oknie
-        if cfg!(not(windows)) {
-            let r = window_radius(ui.ctx());
-            let screen = ui.ctx().content_rect();
-            let bg = if self.full { full::BASE } else { self.p.bg };
-            ui.ctx().layer_painter(egui::LayerId::background()).rect_filled(screen, CornerRadius::same(r), bg);
-        }
         if !self.full {
             self.drag_strip(ui);
         }
@@ -1014,7 +1017,7 @@ impl Gui {
                     if k < 1.0 {
                         let screen = ui.ctx().content_rect();
                         let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::new("main-in"));
-                        ui.ctx().layer_painter(layer).rect_filled(screen, CornerRadius::same(window_radius(ui.ctx())), self.p.bg.gamma_multiply(1.0 - widgets::ease(k)));
+                        ui.ctx().layer_painter(layer).rect_filled(screen, CornerRadius::ZERO, self.p.bg.gamma_multiply(1.0 - widgets::ease(k)));
                         ui.ctx().request_repaint();
                     } else {
                         self.main_in = None;
@@ -1032,10 +1035,6 @@ impl Gui {
 
     fn main(&mut self, ui: &mut egui::Ui) {
         let mut p = self.p;
-        // Linux: tło okna (z zaokrąglonymi rogami) jest już narysowane, panele go nie zakrywają
-        if cfg!(not(windows)) {
-            p.bg = egui::Color32::TRANSPARENT;
-        }
         // Full Dynamic: tło okna to kolory okładki, panele go nie zakrywają
         let mix = self.full_mix();
         if mix > 0.0 {
@@ -1121,8 +1120,22 @@ impl Gui {
         let p = self.p;
         let bar = egui::Rect::from_min_size(area.min, egui::vec2(area.width(), 60.0));
         // pasek przeciąga okno i zasłania stronę pod sobą (klik nie trafia w to, co pod nim)
-        let drag = ui.interact(bar, egui::Id::unique("topbar-drag"), egui::Sense::click_and_drag());
-        self.drag_window(&drag);
+        let hole = ui.ctx().data_mut(|d| d.remove_temp::<Option<egui::Rect>>(egui::Id::unique("topbar-hole"))).flatten();
+        match hole {
+            // omijamy przypięte zakładki ustawień: przeciąganie tylko po ich bokach
+            Some(h) => {
+                let left = egui::Rect::from_min_max(bar.min, egui::pos2(h.left(), bar.bottom()));
+                let right = egui::Rect::from_min_max(egui::pos2(h.right(), bar.top()), bar.max);
+                for (i, part) in [left, right].into_iter().enumerate() {
+                    let drag = ui.interact(part, egui::Id::unique(("topbar-drag", i)), egui::Sense::click_and_drag());
+                    self.drag_window(&drag);
+                }
+            }
+            None => {
+                let drag = ui.interact(bar, egui::Id::unique("topbar-drag"), egui::Sense::click_and_drag());
+                self.drag_window(&drag);
+            }
+        }
         let panel_k = panel_anim(&self.ctx, "panel-open", self.panel.is_some(), 0.6);
         let right = 138.0 - 122.0 * panel_k;
         let inner = egui::Rect::from_min_max(bar.min + egui::vec2(22.0, 0.0), bar.max - egui::vec2(right, 0.0));
@@ -1436,7 +1449,7 @@ impl eframe::App for Gui {
         // zamknięcie okna: najpierw je chowamy, a odtwarzacz zatrzymuje się już bez widocznego okna
         if ctx.input(|i| i.viewport().close_requested()) {
             // ekran logowania zamyka się zwyczajnie: nie ma czego grać w tle
-            if cfg!(windows) && self.config.tray && !self.quitting && matches!(self.screen, Screen::Main) {
+            if self.config.tray && !self.quitting && matches!(self.screen, Screen::Main) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             }
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
@@ -1465,7 +1478,6 @@ impl eframe::App for Gui {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        #[cfg(windows)]
         crate::tray::set_enabled(false);
         self.app.flush();
         let app = self.app.clone();
@@ -1513,16 +1525,6 @@ fn panel_anim(ctx: &egui::Context, id: &str, open: bool, _secs: f32) -> f32 {
     if open { widgets::float(t) } else { t * t * t }
 }
 
-/// Promień rogów okna rysowanych przez aplikację: tylko Linux (w Windows 11 rogi robi system),
-/// i tylko gdy okno nie jest zmaksymalizowane ani na pełnym ekranie.
-pub fn window_radius(ctx: &egui::Context) -> u8 {
-    if cfg!(windows) {
-        return 0;
-    }
-    let (max, full) = ctx.input(|i| (i.viewport().maximized.unwrap_or(false), i.viewport().fullscreen.unwrap_or(false)));
-    if max || full { 0 } else { 12 }
-}
-
 /// Ziarno jak w motywach Zena: drobny szum na całym oknie (suwak 0–100 % → siła 25–100 %).
 fn grain(ctx: &egui::Context, amount: f32) {
     const SIZE: usize = 256;
@@ -1555,7 +1557,7 @@ fn grain(ctx: &egui::Context, amount: f32) {
     let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(screen.width() * ppp / SIZE as f32, screen.height() * ppp / SIZE as f32));
     let layer = egui::LayerId::new(egui::Order::Debug, egui::Id::new("grain"));
     // prostokąt z teksturą i rogami okna: na Linuksie ziarno nie wychodzi poza zaokrąglone rogi
-    let shape = egui::epaint::RectShape::filled(screen, CornerRadius::same(window_radius(ctx)), egui::Color32::from_white_alpha((strength * 0.13 * 255.0) as u8))
+    let shape = egui::epaint::RectShape::filled(screen, CornerRadius::ZERO, egui::Color32::from_white_alpha((strength * 0.13 * 255.0) as u8))
         .with_texture(tex.id(), uv);
     ctx.layer_painter(layer).add(shape);
 }

@@ -1,6 +1,6 @@
 [package]
 name = "tunely"
-version = "2.2.0"
+version = "2.2.1"
 edition = "2024"
 repository = "https://github.com/G4rnek/Tunely"
 license-file = "LICENSE"
@@ -33,19 +33,10 @@ tokio-tungstenite = { version = "0.28", default-features = false, features = ["c
 url = "2.5.9"
 resvg = { version = "0.50", default-features = false }
 woff2-patched = "0.4"
-
-[target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_SystemInformation","Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_Graphics_Dwm", "Win32_UI_Controls"] }
 keyring = { version = "3", features = ["windows-native"] }
 winreg = "0.56.0"
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
-
-[target.'cfg(target_os = "linux")'.dependencies]
-# okno pod X11 i Wayland (eframe bez domyślnych funkcji ich nie włącza)
-eframe = { version = "0.38", default-features = false, features = ["x11", "wayland"] }
-egui-winit = { version = "0.38", default-features = false, features = ["x11", "wayland"] }
-# tokeny w systemowym pęku kluczy (Secret Service), z zapasem w pamięci jądra
-keyring = { version = "3", features = ["linux-native-sync-persistent", "crypto-rust"] }
 
 [profile.release]
 lto = "thin"
@@ -57,7 +48,7 @@ winresource = "0.1.34"
 
 [patch.crates-io]
 # Poprawiona wersja librespot (crmne/librespot, ta sama co w Spotifast): przerwa po odmowie klucza audio,
-# pobieranie kluczy po jednym, wczesne pobieranie nastÄ™pnych utworÃ³w. Zob. THIRD-PARTY-NOTICES.md.
+# pobieranie kluczy po jednym, wczesne pobieranie następnych utworów. Zob. THIRD-PARTY-NOTICES.md.
 librespot-audio = { git = "https://github.com/crmne/librespot", rev = "46053103d75932e3fa66250d794d4dd827e67c93" }
 librespot-connect = { git = "https://github.com/crmne/librespot", rev = "46053103d75932e3fa66250d794d4dd827e67c93" }
 librespot-core = { git = "https://github.com/crmne/librespot", rev = "46053103d75932e3fa66250d794d4dd827e67c93" }

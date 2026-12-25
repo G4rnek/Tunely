@@ -6,16 +6,13 @@
   <a href="https://github.com/G4rnek/Tunely/releases/latest/download/Tunely.exe">
     <img src="download-button.png" alt="Download Tunely.exe" width="280">
   </a>
-  <br>
-  <a href="https://github.com/G4rnek/Tunely/releases/latest/download/Tunely-linux-x86_64">Linux (x86_64)</a>
 </p>
 
-A lightweight Spotify client for Windows and Linux with a built-in player, equalizer, synced lyrics, a library panel and one-click updates.
+A lightweight Spotify client for Windows with a built-in player, equalizer, synced lyrics, a library panel and one-click updates.
 Built with Rust, [librespot](https://github.com/librespot-org/librespot) and [egui](https://github.com/emilk/egui): a native window, no browser engine, no Electron.
 
-64-bit Windows 10 and 11, or 64-bit Linux (X11 or Wayland). Needs a **Spotify Premium** account.
+64-bit Windows 10 and 11. Needs a **Spotify Premium** account.
 If Windows SmartScreen appears, click **More info → Run anyway**. The app is not code-signed yet.
-On Linux, make the file executable and run it: `chmod +x Tunely-linux-x86_64 && ./Tunely-linux-x86_64`.
 
 > Unofficial project, not affiliated with Spotify AB. Spotify is a trademark of Spotify AB.
 
@@ -64,13 +61,14 @@ Some accounts are refused by the built-in player. In **Settings → Playback →
 2. **Get a key** on Spotify's page, paste it and save. The key is yours only: do not share it.
 3. **Pair** once: in the Spotify app on the same network, choose the device ending in "Soloist".
 
-Needs Premium. The equalizer, output selection, audio quality and music-reactive waves work only with the built-in player.
+Needs Premium. The equalizer, output selection and audio quality work only with the built-in player.
+With Soloist, the waves and background follow the sound of the default Windows output, so other apps move them too.
+You can also choose the player on the sign-in screen.
 A Soloist version stops working 90 days after its release; download it again in Settings.
 
 ## Requirements
 
 - 64-bit Windows 10 or 11 with OpenGL 2.0 graphics (any GPU driver from the last decade)
-- or 64-bit Linux (glibc 2.35 or newer, e.g. Ubuntu 22.04+, Fedora 36+) with ALSA or PipeWire/PulseAudio sound and a keyring service (GNOME Keyring, KWallet) for the sign-in tokens
 - A Spotify Premium account
 
 ## How it reads your library
@@ -81,8 +79,8 @@ The Web API is used only for search, likes, following, recently played and devic
 
 ## Privacy
 
-- Client ID and settings: `%APPDATA%\Tunely\config.json` (Linux: `~/.config/Tunely/config.json`). Sign-in tokens: Windows Credential Manager (Linux: the system keyring).
-- Playback errors: `%LOCALAPPDATA%\Tunely\tunely.log` (no tokens). Playlist cache, covers, audio cache (up to 1 GB) and play history: `%LOCALAPPDATA%\Tunely`, each can be cleared in Settings. On Linux all of it is in `~/.local/share/Tunely`.
+- Client ID and settings: `%APPDATA%\Tunely\config.json`. Sign-in tokens: Windows Credential Manager.
+- Playback errors: `%LOCALAPPDATA%\Tunely\tunely.log` (no tokens). Playlist cache, covers, audio cache (up to 1 GB) and play history: `%LOCALAPPDATA%\Tunely`, each can be cleared in Settings.
 - With the Soloist engine, the program and its data are in `%LOCALAPPDATA%\Tunely\soloist`; your Soloist key is stored there by Soloist itself.
 - The app talks to Spotify and GitHub (update check). When Spotify has no lyrics for a song, it sends the title, artist, album and length to lrclib.net.
 
@@ -94,9 +92,7 @@ Requires [Rust](https://rustup.rs) and Visual Studio Build Tools (C++ and the Wi
 cargo build --release
 ```
 
-On Linux (Debian/Ubuntu) first install `pkg-config libssl-dev libasound2-dev libdbus-1-dev libxkbcommon-dev libwayland-dev`, then run the same command.
-
-Output: `target\release\tunely.exe` (Linux: `target/release/tunely`). If the linker reports `LNK1104`, the path is too long: move the folder closer to the drive root or set `$env:CARGO_TARGET_DIR`.
+Output: `target\release\tunely.exe`. If the linker reports `LNK1104`, the path is too long: move the folder closer to the drive root or set `$env:CARGO_TARGET_DIR`.
 Keep `Cargo.lock` in the repository: it pins `vergen` 9.0.6, without which librespot 0.8.0 does not compile.
 
 ## Credits
@@ -115,7 +111,7 @@ Keep `Cargo.lock` in the repository: it pins `vergen` 9.0.6, without which libre
 
 ## 🇵🇱 Po polsku
 
-Lekki klient Spotify dla Windows i Linuksa: wbudowany odtwarzacz, korektor, synchronizowane teksty, panel biblioteki i aktualizacje jednym kliknięciem.
+Lekki klient Spotify dla Windows: wbudowany odtwarzacz, korektor, synchronizowane teksty, panel biblioteki i aktualizacje jednym kliknięciem.
 
 - **Biblioteka** – playlisty, albumy i wykonawcy: przypinanie, filtr, lista lub siatka, zwijanie, własna kolejność
 - **Playlisty** – kolory z okładki, sortowanie po kolumnach, całe playlisty wczytywane od razu i zapamiętywane na dysku
@@ -137,4 +133,4 @@ Interfejs jest natywny (Rust + egui), bez przeglądarki WebView2: cała aplikacj
 (przy aktualizacji z wersji 1.x dodaj ten nowy adres: port zmienił się z 8989 na 8990),
 skopiuj Client ID do Tunely i zaloguj się, potem w panelu **Urządzenia** wybierz **Skonfiguruj odtwarzanie**. Wymagane jest konto **Spotify Premium**.
 
-Działa na 64-bitowym Windows 10 i 11 oraz 64-bitowym Linuksie (plik `Tunely-linux-x86_64` w wydaniach: `chmod +x`, potem uruchom). Aplikacja jest nieoficjalna i niezwiązana ze Spotify AB.
+Działa na 64-bitowym Windows 10 i 11. Aplikacja jest nieoficjalna i niezwiązana ze Spotify AB.
